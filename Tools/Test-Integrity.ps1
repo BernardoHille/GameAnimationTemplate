@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Compara o estado atual do projeto (ou de um backup) com um manifesto SHA-256.
 .OUTPUTS

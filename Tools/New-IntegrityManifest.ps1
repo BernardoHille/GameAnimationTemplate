@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Gera um manifesto SHA-256 (caminho relativo; tamanho; hash) dos arquivos originais do projeto hospedeiro.
 .DESCRIPTION
