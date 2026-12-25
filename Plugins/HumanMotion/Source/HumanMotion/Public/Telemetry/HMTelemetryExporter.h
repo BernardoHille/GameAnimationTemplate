@@ -59,6 +59,9 @@ namespace HumanMotion::Json
 	HUMANMOTION_API TSharedRef<FJsonObject> ToJson(const FHMMotionSummary& Value);
 	HUMANMOTION_API TSharedRef<FJsonObject> ToJson(const FHMSessionSummary& Value);
 	HUMANMOTION_API FString ToString(const TSharedRef<FJsonObject>& Object);
-	/** UTF-8 sem BOM; grava em .tmp e renomeia, para nunca deixar arquivo parcial. */
+	/**
+	 * UTF-8 sem BOM; grava em .tmp e renomeia: o destino nunca fica com conteúdo parcial. Se ele já existia, o motor o apaga antes de
+	 * renomear, então um processo encerrado nesse instante deixa só o .tmp, completo.
+	 */
 	HUMANMOTION_API bool SaveAtomically(const FString& Content, const FString& FilePath);
 }

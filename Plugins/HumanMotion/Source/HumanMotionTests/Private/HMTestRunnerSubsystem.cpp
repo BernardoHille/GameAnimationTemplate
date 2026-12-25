@@ -22,9 +22,11 @@
 #include "GameFramework/WorldSettings.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMisc.h"
+#include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "HMPerformanceRecorder.h"
 #include "HMPoseSearchWarmup.h"
+#include "HMRunJournal.h"
 #include "HMTestLibrary.h"
 #include "HMTestSettings.h"
 #include "HumanMotionLog.h"
@@ -223,6 +225,7 @@ bool UHMTestRunnerSubsystem::StartTest(const FName Id, const FHMTestOptions& Opt
 	Definition = Found;
 	ActiveOptions = Options;
 	bBenchmarkRequested = false;
+	RecordStart(ActiveOptions.Configuration.ToString(), ActiveOptions.RunIndex);
 	BeginPreparing();
 	return true;
 }
@@ -271,6 +274,7 @@ bool UHMTestRunnerSubsystem::StartBenchmark(const FHMBenchmarkOptions& Options)
 	Definition = nullptr;
 	ActiveBenchmark = Options;
 	bBenchmarkRequested = true;
+	RecordStart(TEXT("Benchmark"), 0);
 	BeginPreparing();
 	return true;
 }
@@ -1270,6 +1274,15 @@ void UHMTestRunnerSubsystem::ReleaseRun()
 	}
 }
 
+void UHMTestRunnerSubsystem::RecordStart(const FString& Configuration, const int32 RunIndex) const
+{
+	const TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
+	Fields->SetStringField(TEXT("id"), Result.Id.ToString());
+	Fields->SetStringField(TEXT("configuration"), Configuration);
+	Fields->SetNumberField(TEXT("runIndex"), RunIndex);
+	FHMRunJournal::Get().Record(TEXT("started"), Fields);
+}
+
 void UHMTestRunnerSubsystem::WriteResult()
 {
 	using namespace HumanMotion::TestRunnerPrivate;
@@ -1346,6 +1359,13 @@ void UHMTestRunnerSubsystem::WriteResult()
 	const TSharedRef<FJsonObject> Evidence = MakeShared<FJsonObject>();
 	Evidence->SetField(TEXT("sessionDirectory"), TextOrNull(Result.Summary.OutputDirectory));
 	Root->SetObjectField(TEXT("evidence"), Evidence);
+	// O nome do arquivo se repete entre execuções: sem isto, um resultado antigo passaria por atual.
+	Root->SetStringField(TEXT("recordedAt"), FDateTime::UtcNow().ToIso8601());
+	Root->SetNumberField(TEXT("processId"), FPlatformProcess::GetCurrentProcessId());
+	Root->SetObjectField(TEXT("build"), FHMRunJournal::DescribeBuild());
+
+	// Antes do arquivo próprio, que é substituído a cada repetição: o diário guarda todas.
+	FHMRunJournal::Get().Record(TEXT("finished"), Root);
 
 	const FString Configuration = FPaths::MakeValidFileName(ActiveOptions.Configuration.ToString(), TEXT('_'));
 	const FString FilePath = FHMTelemetryExporter::GetOutputDirectory(*ActiveOptions.OutputSubfolder) / Configuration
@@ -2032,6 +2052,7 @@ void UHMTestRunnerSubsystem::CompleteBenchmarkWrite()
 		Result.Message = FString::Printf(TEXT("Os resultados não puderam ser gravados em %s."), *PendingBenchmarkFile);
 		UE_LOG(LogHumanMotionTest, Error, TEXT("Benchmark %s: %s"), *ActiveBenchmark.Name, *Result.Message);
 	}
+	RecordBenchmarkEnd();
 }
 
 void UHMTestRunnerSubsystem::AbortBenchmark(const EHMExecutionStatus Status, const FString& Message)
@@ -2051,6 +2072,18 @@ void UHMTestRunnerSubsystem::AbortBenchmark(const EHMExecutionStatus Status, con
 	Result.Message = Message;
 	UE_LOG(LogHumanMotionTest, Warning, TEXT("Benchmark %s descartado (%s): %s"), *ActiveBenchmark.Name,
 		*HumanMotion::TestRunnerPrivate::NameOf(Status), *Message);
+	RecordBenchmarkEnd();
+}
+
+void UHMTestRunnerSubsystem::RecordBenchmarkEnd() const
+{
+	const TSharedRef<FJsonObject> Fields = MakeShared<FJsonObject>();
+	Fields->SetStringField(TEXT("id"), Result.Id.ToString());
+	Fields->SetStringField(TEXT("configuration"), TEXT("Benchmark"));
+	Fields->SetNumberField(TEXT("runIndex"), 0);
+	Fields->SetStringField(TEXT("execution"), HumanMotion::TestRunnerPrivate::NameOf(Result.Execution));
+	Fields->SetStringField(TEXT("message"), Result.Message);
+	FHMRunJournal::Get().Record(TEXT("finished"), Fields);
 }
 
 void UHMTestRunnerSubsystem::EndBenchmark()

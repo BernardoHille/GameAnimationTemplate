@@ -199,6 +199,8 @@ private:
 	void Finish();
 	void CollectAnomalies(TConstArrayView<FHMFrameSample> Samples, TConstArrayView<FHMTelemetryEvent> Events);
 	void Conclude(EHMExecutionStatus Status, const FString& Message);
+	/** Anota o início no diário: sem o fim correspondente, o teste foi interrompido com o processo. */
+	void RecordStart(const FString& Configuration, int32 RunIndex) const;
 	void WriteResult();
 	void AddEvent(FName EventName, const FString& Detail) const;
 	void SetHUDTestName(const FText& Name) const;
@@ -236,6 +238,7 @@ private:
 	void AbortBenchmark(EHMExecutionStatus Status, const FString& Message);
 	void EndBenchmark();
 	void CompleteBenchmarkWrite();
+	void RecordBenchmarkEnd() const;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UHMInputProfile> InputProfile;

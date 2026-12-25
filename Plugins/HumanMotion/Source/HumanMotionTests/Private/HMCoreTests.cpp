@@ -5,6 +5,7 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "HAL/FileManager.h"
+#include "HMRunJournal.h"
 #include "HMTestLibrary.h"
 #include "HMTestSettings.h"
 #include "Input/HMInputProfile.h"
@@ -1773,6 +1774,55 @@ bool FHMCoreExportAsyncTest::RunTest(const FString& Parameters)
 		const TSharedPtr<FJsonObject> Root = ParseJson(Content);
 		TestJsonString(*this, Root, TEXT("summary.sessionId"), Id);
 		TestJsonString(*this, Root, TEXT("metadata.observação"), HostileText);
+	}
+	return true;
+}
+
+// --- Diário das execuções ---------------------------------------------------------------------------------------
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreRunJournalTest, "HumanMotion.Core.Runner.Journal", HumanMotion::CoreTestsPrivate::TestFlags)
+bool FHMCoreRunJournalTest::RunTest(const FString& Parameters)
+{
+	using namespace HumanMotion::CoreTestsPrivate;
+
+	const FString Directory = FPaths::ConvertRelativePathToFull(FPaths::AutomationTransientDir() / TEXT("HumanMotion") / FGuid::NewGuid().ToString());
+	ON_SCOPE_EXIT
+	{
+		IFileManager::Get().DeleteDirectory(*Directory, false, true);
+	};
+
+	FHMRunJournal Journal(Directory / TEXT("Journal") / TEXT("diario.jsonl"));
+	const auto ReadLines = [&Journal]()
+	{
+		FString Content;
+		FFileHelper::LoadFileToString(Content, *Journal.GetFilePath());
+		TArray<FString> Lines;
+		Content.ParseIntoArrayLines(Lines);
+		return Lines;
+	};
+
+	const TSharedRef<FJsonObject> Started = MakeShared<FJsonObject>();
+	Started->SetStringField(TEXT("id"), TEXT("HM_TEST"));
+	TestTrue(TEXT("Início gravado"), Journal.Record(TEXT("started"), Started));
+	// Lido entre as duas gravações: se o processo morresse aqui, é isto que restaria.
+	TestEqual(TEXT("O início já está no disco antes do fim"), ReadLines().Num(), 1);
+
+	const TSharedRef<FJsonObject> Finished = MakeShared<FJsonObject>();
+	Finished->SetStringField(TEXT("id"), TEXT("HM_TEST"));
+	// Uma quebra de linha no texto não pode partir o registro em dois.
+	Finished->SetStringField(TEXT("message"), HostileText);
+	TestTrue(TEXT("Fim gravado"), Journal.Record(TEXT("finished"), Finished));
+
+	const TArray<FString> Lines = ReadLines();
+	if (TestEqual(TEXT("Uma linha por evento, sem sobrescrever a anterior"), Lines.Num(), 2))
+	{
+		const TSharedPtr<FJsonObject> First = ParseJson(Lines[0]);
+		const TSharedPtr<FJsonObject> Second = ParseJson(Lines[1]);
+		TestJsonString(*this, First, TEXT("event"), TEXT("started"));
+		TestJsonString(*this, First, TEXT("id"), TEXT("HM_TEST"));
+		TestJsonString(*this, Second, TEXT("event"), TEXT("finished"));
+		TestJsonString(*this, Second, TEXT("message"), HostileText);
+		TestTrue(TEXT("Memória registrada"), First.IsValid() && First->GetNumberField(TEXT("privateMB")) > 0.0);
 	}
 	return true;
 }

@@ -16,6 +16,7 @@
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "HMRunJournal.h"
 #include "HMTestLibrary.h"
 #include "HMTestRunnerSubsystem.h"
 #include "HMTestSettings.h"
@@ -596,6 +597,12 @@ namespace HumanMotion::GameplayTestsPrivate
 
 			FHMTestOptions Options;
 			Options.Configuration = ConfigurationName;
+			// Uma pasta por processo do editor e um número por repetição: nenhum resultado substitui outro, e os de compilações
+			// diferentes não se misturam. Apagar e regravar os mesmos arquivos em rajada também é a causa provável de o Defender ter
+			// confundido o editor com ransomware e o encerrado (Docs/HumanMotion/08_KnownIssues.md).
+			static TMap<FName, int32> NumRuns;
+			Options.OutputSubfolder = TEXT("Reports/Runs") / FHMRunJournal::Get().GetName();
+			Options.RunIndex = NumRuns.FindOrAdd(Context->Definition.Id)++;
 			if (!NewRunner->StartTest(Context->Definition.Id, Options))
 			{
 				Conclude(NewRunner->GetLastResult());
