@@ -1,0 +1,65 @@
+# HumanMotion - politica de LISTA DE PERMISSAO
+# O projeto hospedeiro contem ~5,6 GB de conteudo da Epic Games que NAO pode ser publicado.
+# Tudo e ignorado por padrao; so entra o que estiver explicitamente liberado abaixo.
+/*
+
+# --- Conteudo proprietario autorizado -------------------------------------------------
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/CLAUDE.md
+!/Docs/
+/Docs/*
+!/Docs/HumanMotion/
+!/Tools/
+!/Plugins/
+/Plugins/*
+!/Plugins/HumanMotion/
+!/Plugins/HumanMotionGASP/
+
+# --- Reforcos: nunca versionar, mesmo dentro das pastas liberadas ---------------------
+Binaries/
+Build/
+DerivedDataCache/
+Intermediate/
+Saved/
+.vs/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+*.sln
+*.slnx
+*.suo
+*.user
+*.VC.db
+*.VC.opendb
+*.opensdf
+*.sdf
+*.pdb
+*.dll
+*.exe
+*.lib
+*.obj
+*.log
+*.dmp
+*.utrace
+*.tmp
+*.bak
+*.zip
+
+# Conteudo de desenvolvedor e assets descartaveis de validacao
+**/Content/Developers/
+**/Content/Testing/MCP/
+
+# Configuracao pessoal, credenciais e ambiente
+.mcp.json
+.claude/
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*token*.json
+*credential*
+*secret*
