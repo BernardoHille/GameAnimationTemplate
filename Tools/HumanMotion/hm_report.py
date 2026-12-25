@@ -1293,7 +1293,85 @@ class Suite:
 		return [run for group in self.groups.values() for run in group.runs]
 
 
+def load_journal(path: Path) -> List[Dict[str, Any]]:
+	"""Eventos de um diário de execuções (JSONL). A última linha pode estar cortada se o processo morreu ao gravá-la."""
+	try:
+		lines = path.read_text(encoding="utf-8").splitlines()
+	except OSError as error:
+		raise InputError("não foi possível ler %s: %s" % (path, error))
+	events = []
+	for index, line in enumerate(lines):
+		try:
+			event = json.loads(line)
+		except ValueError:
+			if index == len(lines) - 1:
+				event = {"event": "truncated"}
+			else:
+				raise InputError("linha %d inválida em %s" % (index + 1, path))
+		if isinstance(event, dict):
+			events.append(event)
+	if not events:
+		raise InputError("diário vazio: %s" % path)
+	return events
+
+
+def interrupted_tests(events: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+	"""Inícios sem fim: o executor só roda um teste por vez, então outro início antes do fim também denuncia a interrupção."""
+	pending: Optional[Dict[str, Any]] = None
+	found = []
+	for event in events:
+		if event.get("event") == "started":
+			if pending:
+				found.append(pending)
+			pending = event
+		elif event.get("event") == "finished":
+			pending = None
+	return found + ([pending] if pending else [])
+
+
+def suite_from_journal(path: Path) -> Suite:
+	"""Reconstrói os resultados de um diário. Repetições do mesmo teste, que no disco se sobrescrevem, viram execuções distintas."""
+	groups: Dict[str, TestGroup] = {}
+	events = load_journal(path)
+	for event in events:
+		test_id = event.get("id")
+		if event.get("event") != "finished" or not isinstance(test_id, str) or event.get("configuration") == "Benchmark":
+			continue
+		runs = groups.setdefault(test_id, TestGroup(test_id, [])).runs
+		runs.append(dict(event, runIndex=len(runs)))
+	if not groups:
+		raise InputError("nenhum teste concluído em %s" % path)
+	ignored = ["%s (interrompido às %s, sem resultado)" % (text_of(event.get("id")), text_of(event.get("time"))) for event in interrupted_tests(events)]
+	return Suite(path, path.stem, groups, ignored)
+
+
+def report_journal(path: Path) -> Document:
+	"""O que aconteceu em um processo do editor: cada teste, a memória e o que ficou sem fim."""
+	events = load_journal(path)
+	process = events[0] if events[0].get("event") == "process" else {}
+	document = Document("Diário %s" % path.stem, "Diário de execuções")
+	document.bullets(["Processo: %s" % text_of(process.get("processId")), "Engine: %s" % text_of(process.get("engine"))]
+		+ ["Módulo %s: %s" % (name, value) for name, value in sorted((process.get("build") or {}).items())])
+	interrupted = interrupted_tests(events)
+	for event in interrupted:
+		document.warning("%s começou às %s e não terminou: o processo ou a sessão de jogo acabou no meio." % (text_of(event.get("id")), text_of(event.get("time"))))
+	rows: List[List[CellLike]] = []
+	start: Dict[str, Any] = {}
+	for event in events:
+		if event.get("event") == "started":
+			start = event
+		elif event.get("event") == "finished":
+			rows.append([text_of(event.get("id")), text_of(start.get("time")), text_of(event.get("execution")), text_of(event.get("quality")),
+				format_number(number(event.get("privateMB")), 0), format_number(number(event.get("numObjects")), 0)])
+	document.heading("Execuções concluídas: %d; interrompidas: %d" % (len(rows), len(interrupted)))
+	if rows:
+		document.table(["Teste", "Início", "Execução", "Qualidade", "Memória privada (MB)", "Objetos"], rows, "llllrr")
+	return document
+
+
 def load_suite(directory: Path) -> Suite:
+	if directory.is_file() and directory.suffix == ".jsonl":
+		return suite_from_journal(directory)
 	if not directory.is_dir():
 		raise InputError("pasta de resultados não encontrada: %s" % directory)
 	groups: Dict[str, TestGroup] = {}
@@ -1323,7 +1401,8 @@ def mixed_conditions(suite: Suite) -> List[str]:
 	def differ(runs: Sequence[Dict[str, Any]], key: str) -> bool:
 		return len({json.dumps(pick(run, key), sort_keys=True) for run in runs if pick(run, "execution") == "Executed"}) > 1
 
-	shared = (("configuration", "configuração"), ("pawnClass", "personagem"), ("telemetryLevel", "telemetria"), ("maxFps", "teto de quadros por segundo"))
+	shared = (("configuration", "configuração"), ("pawnClass", "personagem"), ("telemetryLevel", "telemetria"), ("maxFps", "teto de quadros por segundo"),
+		("build", "compilação dos módulos"))
 	own = (("inputs", "entradas"), ("strafe", "orientação pela câmera"), ("startMarker", "ponto de partida"))
 	return ["%s varia entre as execuções desta pasta" % label for key, label in shared if differ(suite.runs, key)] + [
 		"%s: %s varia entre as execuções" % (group.id, label) for group in suite.groups.values() for key, label in own if differ(group.runs, key)]
@@ -2067,6 +2146,11 @@ def reference_lines(suite: Suite) -> List[str]:
 
 def resolve_input(text: str, root: Path, subfolder: str) -> Path:
 	"""Aceita caminho relativo à pasta atual, à raiz de dados ou à subpasta própria do comando."""
+	if text == "Automation":
+		# Cada processo do editor grava em Reports/Runs/<data>_<PID>/Automation; o nome curto é a rodada mais recente.
+		rounds = sorted((root / "Reports" / "Runs").glob("*/Automation"))
+		if rounds:
+			return rounds[-1].resolve()
 	path = Path(text)
 	candidates = [path] if path.is_absolute() else [path, root / path, root / subfolder / path]
 	return next((candidate for candidate in candidates if candidate.exists()), path).resolve()
@@ -2082,13 +2166,15 @@ def build_parser() -> Parser:
 	command = commands.add_parser("session", parents=[common, output], help="uma sessão de telemetria")
 	command.add_argument("input", help="pasta com frames.csv e session.json")
 	command = commands.add_parser("suite", parents=[common, output], help="todos os testes de uma configuração")
-	command.add_argument("input", help="pasta com os resultados <Id>_run<N>.json")
+	command.add_argument("input", help="pasta com os resultados <Id>_run<N>.json, ou um diário .jsonl")
 	command = commands.add_parser("compare", parents=[common, output], help="configurações B, C... em relação a A")
 	command.add_argument("inputs", nargs="+", help="duas ou mais pastas de resultados; a primeira é a referência")
 	command = commands.add_parser("benchmark", parents=[common, output], help="comparativo de desempenho")
 	command.add_argument("input", help="arquivo CSV do benchmark")
 	command = commands.add_parser("limits", parents=[common, output], help="referência do personagem original para Config/Game.ini do HumanMotionGASP")
 	command.add_argument("input", help="pasta com os resultados do personagem original")
+	command = commands.add_parser("journal", parents=[common, output], help="diário de um processo do editor: o que terminou e o que foi interrompido")
+	command.add_argument("input", help="arquivo .jsonl de Reports/Journal")
 	commands.add_parser("index", parents=[common], help="refaz o índice dos relatórios")
 	return parser
 
@@ -2106,6 +2192,9 @@ def run(arguments: argparse.Namespace) -> List[Path]:
 	if arguments.command == "suite":
 		source = resolve_input(arguments.input, root, "Reports")
 		return report_suite(source, root).write(out, "suite_" + safe_name(source.name))
+	if arguments.command == "journal":
+		source = resolve_input(arguments.input, root, "Reports/Journal")
+		return report_journal(source).write(out, "journal_" + safe_name(source.stem))
 	if arguments.command == "limits":
 		source = resolve_input(arguments.input, root, "Reports")
 		target = out / ("limits_%s.ini" % safe_name(source.name))

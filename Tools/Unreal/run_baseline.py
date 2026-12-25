@@ -88,9 +88,11 @@ class Driver:
 	def save(self, state):
 		path = output_path("Reports", "Baseline", "benchmark_progress.json" if self.benchmark else "progress.json")
 		os.makedirs(os.path.dirname(path), exist_ok=True)
-		with open(path, "w", encoding="utf-8") as file:
-			json.dump({"state": state, "done": self.index, "total": len(self.plan), "seconds": round(time.time() - self.started, 1),
+		# O PID permite a quem acompanha distinguir "em andamento" de "o editor morreu". A troca é atômica: a leitura nunca pega meio arquivo.
+		with open(path + ".tmp", "w", encoding="utf-8") as file:
+			json.dump({"state": state, "pid": os.getpid(), "updated": time.strftime("%Y-%m-%dT%H:%M:%S"), "done": self.index, "total": len(self.plan), "seconds": round(time.time() - self.started, 1),
 				"error": self.error, "results": self.results}, file, ensure_ascii=False, indent=1)
+		os.replace(path + ".tmp", path)
 
 	def finish(self, error=""):
 		global _state

@@ -433,6 +433,20 @@ class SuiteTest(ReportTestCase):
 		self.assertIn("personagem varia entre as execuções desta pasta", markdown)
 		self.assertIn("tentativa descartada por engasgo da máquina: quadro de 180 ms em 3.20 s", markdown)
 
+	def test_compilacoes_misturadas(self):
+		"""Um arquivo antigo, sem a identificação, também conta como outra compilação."""
+		folder = self.root / "Reports" / "A_Original"
+		write_suite(folder)
+		self.assertNotIn("compilação dos módulos varia", self.report("suite", "A_Original", stem="suite_A_Original")[0])
+		write_json(folder / "HM_001_run1.json", dict(make_result("HM_001", 1), build={"HumanMotion": "x.dll 2026-01-02"}))
+		self.assertIn("compilação dos módulos varia entre as execuções desta pasta", self.report("suite", "A_Original", stem="suite_A_Original")[0])
+
+	def test_automation_e_a_rodada_mais_recente(self):
+		for name, slide in (("20260101-090000_7", 5.0), ("20260102-090000_3", 9.0)):
+			write_suite(self.root / "Reports" / "Runs" / name / "Automation", slide=slide, configuration="Automation")
+		self.assertEqual(hm.resolve_input("Automation", self.root, "Reports").parent.name, "20260102-090000_3")
+		self.report("suite", "Automation", stem="suite_Automation")
+
 	def test_pasta_sem_resultados(self):
 		(self.root / "Reports" / "Vazia").mkdir()
 		self.assertEqual(self.run_tool("suite", "Vazia")[0], 1)
@@ -613,6 +627,48 @@ class BenchmarkTest(ReportTestCase):
 		write_rows(path, BENCHMARK_HEADER, [])
 		self.assertEqual(self.run_tool("benchmark", path)[0], 1)
 		self.assertEqual(self.run_tool("benchmark", "nada.csv")[0], 1)
+
+
+class JournalTest(ReportTestCase):
+	def write_journal(self, events, tail=""):
+		path = self.root / "Reports" / "Journal" / "20260101-000000_7.jsonl"
+		path.parent.mkdir(parents=True, exist_ok=True)
+		path.write_text("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events) + tail, encoding="utf-8")
+		return path
+
+	def event(self, name, test_id="", **fields):
+		return dict({"event": name, "time": "2026-01-01T00:00:00.000Z", "privateMB": 9000, "numObjects": 400000, "id": test_id,
+			"configuration": "Automation"}, **fields)
+
+	def finished(self, test_id):
+		return self.event("finished", test_id, execution="Executed", quality="Approved", checks=[], summary=make_summary())
+
+	def test_processo_encerrado_no_meio(self):
+		path = self.write_journal([{"event": "process", "processId": 7, "engine": "5.9", "build": {"HumanMotion": "x.dll 2026"}},
+			self.event("started", "HM_007"), self.finished("HM_007"), self.event("started", "HM_008")])
+		self.assertEqual([event["id"] for event in hm.interrupted_tests(hm.load_journal(path))], ["HM_008"])
+		self.assertEqual(self.run_tool("journal", path.name)[0], 0)
+		page = (self.root / "Reports" / "journal_20260101-000000_7.md").read_text(encoding="utf-8")
+		self.assertIn("HM_008 começou às", page)
+		self.assertIn("concluídas: 1; interrompidas: 1", page)
+
+	def test_linha_final_cortada_preserva_as_anteriores(self):
+		path = self.write_journal([self.event("started", "HM_001"), self.finished("HM_001"), self.event("started", "HM_002")], '{"event": "fini')
+		self.assertEqual(sorted(hm.load_suite(path).groups), ["HM_001"])
+		self.assertEqual([event["id"] for event in hm.interrupted_tests(hm.load_journal(path))], ["HM_002"])
+
+	def test_linha_cortada_no_meio_e_erro(self):
+		path = self.write_journal([], '{"event": "sta\n' + json.dumps(self.finished("HM_001")) + "\n")
+		self.assertRaises(hm.InputError, hm.load_journal, path)
+
+	def test_repeticoes_viram_execucoes(self):
+		path = self.write_journal([event for _ in range(3) for event in (self.event("started", "HM_008"), self.finished("HM_008"))]
+			+ [self.event("started", "Custo", configuration="Benchmark"), self.event("finished", "Custo", configuration="Benchmark", execution="Executed")])
+		suite = hm.load_suite(path)
+		self.assertEqual(list(suite.groups), ["HM_008"])
+		self.assertEqual([run["runIndex"] for run in suite.groups["HM_008"].runs], [0, 1, 2])
+		self.assertEqual(hm.interrupted_tests(hm.load_journal(path)), [])
+		self.assertEqual(self.run_tool("suite", str(path))[0], 0)
 
 
 class IndexTest(ReportTestCase):
