@@ -123,6 +123,8 @@ O HUD técnico é a parte cara: cerca de 0,3 ms a mais que a telemetria `Advance
 
 O tempo de *render thread* é **indisponível** neste benchmark. A engine informou 0,0001 ms por quadro, valor impossível para um quadro desenhado, e o relatório o descarta.
 
+Essa medição é anterior à compilação final. Nela, um benchmark menor, de 8 blocos, deu 0,034 ms no `Basic` (p95 0,049) e 0,059 ms no `Advanced` (p95 0,087): a mesma ordem de grandeza, ainda abaixo da meta de 0,2 ms. As diferenças de tempo de quadro em relação ao original ficaram abaixo da resolução da medição.
+
 ## Custo por sistema e comparação com a auditoria
 
 Um personagem correndo a 500 cm/s, mediana de 8 capturas com a mesma ferramenta da auditoria:
@@ -135,7 +137,17 @@ Um personagem correndo a 500 cm/s, mediana de 8 capturas com a mesma ferramenta 
 | Offset Root Bone | 0,19 | 0,13 | 0,12 | 0,14 |
 | Character Movement | 0,23 | 0,16 | 0,15 | 0,17 |
 
-No laboratório, os sistemas de animação custam de 24% a 50% menos que na auditoria. O original e o derivado ficam próximos entre si, então a diferença não vem do HumanMotion. O mapa, a resolução e a sessão do editor eram outros; repetir a medida no mapa da Epic, para separar essas causas, está **pendente**.
+Essas colunas vêm de sessões diferentes do editor. Para separar o efeito do mapa, a compilação final foi medida nos dois mapas, na mesma sessão. Cada personagem foi medido duas vezes por mapa, em ordem alternada; os valores são as duas medianas de 8 capturas:
+
+| Sistema (ms) | Original, mapa da Epic | Derivado, mapa da Epic | Original, laboratório | Derivado, laboratório |
+|---|---:|---:|---:|---:|
+| Animação em *worker thread* | 0,98 e 0,99 | 1,00 e 1,14 | 1,05 e 1,21 | 1,03 e 1,04 |
+| Motion Matching | 0,26 e 0,27 | 0,25 e 0,29 | 0,23 e 0,30 | 0,23 e 0,25 |
+| Foot Placement | 0,05 e 0,06 | 0,06 e 0,07 | 0,05 e 0,05 | 0,05 e 0,05 |
+| Offset Root Bone | 0,14 e 0,16 | 0,14 e 0,17 | 0,15 e 0,18 | 0,15 e 0,16 |
+| Character Movement | 0,19 e 0,23 | 0,19 e 0,20 | 0,15 e 0,17 | 0,15 e 0,16 |
+
+O derivado custa o mesmo que o original no mapa da Epic, dentro da variação entre repetições. O mapa também não explica a diferença de 24% a 50% entre a auditoria e a primeira medição do laboratório: na mesma sessão, os sistemas de animação custam quase o mesmo nos dois. O que muda é a sessão do editor, por um motivo não isolado. Por isso, só compare custos medidos na mesma sessão.
 
 As velocidades coincidem com as da auditoria: 200, 500 e 700 cm/s.
 

@@ -54,9 +54,13 @@ Jogo, lateral, frontal, traseira, superior, três quartos, close dos pés, acomp
 
 ## Vídeo
 
-`P` grava uma sequência PNG numerada em `Saved/HumanMotion/Videos/<nome>` com passo de tempo fixo: nenhum quadro é perdido, mesmo que a gravação seja mais lenta que o tempo real. A gravação termina ao apertar `P` de novo ou ao completar 10 s de vídeo (300 imagens a 30 por segundo); com o tempo desacelerado, isso cobre menos tempo de jogo. Para mudar, ajuste `MaxCaptureSeconds` (até 30) e `CaptureFrameRate` no `AHMLabDirector` do mapa. `build_lab.py` recria esse ator com os valores padrão. `sequence.json` guarda frequência, câmera e velocidade do tempo. Não use essas sessões para medir desempenho.
+`P` grava uma sequência PNG numerada em `Saved/HumanMotion/Videos/<nome>` com passo de tempo fixo: nenhum quadro é perdido, mesmo que a gravação seja mais lenta que o tempo real. A gravação termina ao apertar `P` de novo ou ao completar 10 s de vídeo (300 imagens a 30 por segundo); com o tempo desacelerado, isso cobre menos tempo de jogo. Para mudar, ajuste `MaxCaptureSeconds` (até 30) e `CaptureFrameRate` no `AHMLabDirector` do mapa. `build_lab.py` recria esse ator com os valores padrão. `sequence.json` guarda frequência, câmera e velocidade do tempo. Não use essas sessões para medir desempenho. As imagens mostram a cena e os visuais técnicos, mas não o HUD, que é interface.
 
-Para juntar as imagens em vídeo é preciso uma ferramenta externa, que não é instalada pelo projeto.
+Para juntar as imagens em vídeo é preciso uma ferramenta externa, que não é instalada pelo projeto. Com o ffmpeg, dentro da pasta da sequência:
+
+```powershell
+ffmpeg -framerate 30 -i frame_%05d.png -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libx264 -crf 20 -pix_fmt yuv420p video.mp4
+```
 
 ## Alterar o laboratório
 

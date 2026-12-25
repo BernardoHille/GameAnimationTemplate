@@ -73,6 +73,8 @@ No editor: **Tools > Session Frontend > Automation**, filtro `HumanMotion`.
 
 Pelo MCP: `AutomationTestToolset.AutomationTestToolset`, com `DiscoverTests`, `ListTests`, `RunTests` e `GetTestResults`.
 
+Resultados: `Saved/HumanMotion/Reports/Runs`, uma pasta por processo do editor. Se o editor terminar no meio, `hm_report.py journal` mostra o que foi concluído. `Tools/Watch-Editor.ps1` registra memória e o motivo do encerramento.
+
 Baseline e custo: `Tools/Unreal/run_baseline.py`. Detalhes em `Docs/HumanMotion/05_AutomatedTests.md` e `07_PerformanceBaseline.md`.
 
 Uma alteração está pronta quando compila sem avisos, `HumanMotion.Core` passa inteiro, os testes de movimento afetados foram executados e a integridade dos originais foi conferida.
@@ -107,9 +109,12 @@ Comentários explicam o porquê, não o quê. Sem pseudocódigo, sem módulo vaz
 - **`contact_l` e `contact_r`**: o Animation Blueprint do CMC transforma essas curvas em `(1 - contato) * 100` em tempo de execução. O perfil de esqueleto cuida disso.
 - **Classe do personagem**: a variável de console `DDCvar.PawnClass` do template troca o personagem em todo o processo do editor. O laboratório não é afetado, mas os mapas da Epic são. O padrão é `-1`.
 - **Coleta de lixo**: custa cerca de 100 ms a cada 61 s. O executor a força antes de cada teste.
+- **Microsoft Defender**: encerrou o editor duas vezes durante os testes, sem *crash* e com código de saída 0. Se o editor sumir, veja `08_KnownIssues.md` antes de procurar a causa no código. Não altere o Defender: a decisão é do proprietário.
+- **Editor por WMI**: não abra o editor com `Win32_Process.Create`. Use `Start-Editor.ps1`.
+- **`QualityConcern` por `Automation`**: quadros irregulares bastam para causá-lo, também no original. Confirme com `run_baseline.py` antes de tratar como regressão.
 - **Live Coding**: não use para mudar `UCLASS`, `USTRUCT`, `UPROPERTY` ou construtores.
 - **Referência de `/Game` para plugin**: é rejeitada pela validação do projeto.
 
 ## Estado atual
 
-Fases 0 e 1 entregues: proteção dos originais, plugins, laboratório, telemetria, testes e baseline. A locomoção é a do template, sem alteração. Próximo passo em `Docs/HumanMotion/10_NextPhase.md`; pendências em `08_KnownIssues.md`.
+Fases 0 e 1 concluídas e validadas: proteção dos originais, plugins, laboratório, telemetria, testes e baseline. A locomoção é a do template, sem alteração. Próximo passo em `Docs/HumanMotion/10_NextPhase.md`; pendências em `08_KnownIssues.md`.

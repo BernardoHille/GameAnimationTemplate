@@ -4,7 +4,7 @@ Há dois grupos. Os de unidade verificam as contas com dados sintéticos de resp
 
 | Grupo | Quantidade | Duração | O que cobre |
 |---|---|---|---|
-| `HumanMotion.Core` | 36 | Alguns segundos | Estatística, análise de movimento, deslizamento, exportação |
+| `HumanMotion.Core` | 37 | Alguns segundos | Estatística, análise de movimento, deslizamento, exportação, diário |
 | `HumanMotion.Gameplay` | 30 | Cerca de 5 min | HM_001 a HM_030 |
 
 ## Executar
@@ -92,7 +92,7 @@ Uma falha funcional não diz de quem é a culpa. Para saber se é do HumanMotion
 
 São pontos de partida, sem calibração por captura de movimento ou revisão artística.
 
-O personagem original já excede alguns. Por isso a baseline dele fica registrada em `Plugins/HumanMotionGASP/Config/Game.ini` (`OriginalReferences`): um excesso que não passa do original em mais de 10% é `KnownLimitation`; acima disso, `QualityConcern`. Para atualizar a referência depois de uma nova baseline:
+O personagem original já excede alguns. Por isso a baseline dele fica registrada em `Plugins/HumanMotionGASP/Config/Game.ini` (`OriginalReferences`): um excesso que não passa do original em mais de 10% é `KnownLimitation`; acima disso, `QualityConcern`. Antes de tratar um `QualityConcern` como regressão, repita com cadência regular: ver [08_KnownIssues.md](08_KnownIssues.md), seção Medição. Para atualizar a referência depois de uma nova baseline:
 
 ```powershell
 python Tools\HumanMotion\hm_report.py limits Baseline/A_Original
@@ -102,7 +102,15 @@ O comando grava as linhas em `Saved/HumanMotion/Reports/limits_A_Original.ini`. 
 
 ## Resultados
 
-Cada teste grava um JSON em `Saved/HumanMotion/Reports/` e uma sessão completa em `Saved/HumanMotion/Sessions/`. Testes rodados pelo editor ficam em `Reports/Automation`, e cada execução sobrescreve a anterior; os da baseline ficam em `Reports/Baseline/<configuração>`. Para ler o conjunto:
+Tudo fica em `Saved/HumanMotion/Reports/`, e cada teste grava também uma sessão completa em `Saved/HumanMotion/Sessions/`.
+
+| Pasta | Conteúdo |
+|---|---|
+| `Runs/<data>_<PID>/Automation` | Um JSON por teste rodado pelo editor. Cada processo tem a sua pasta e cada repetição o seu número: nenhum resultado substitui outro |
+| `Journal/<data>_<PID>.jsonl` | Diário do mesmo processo, gravado no início e no fim de cada teste |
+| `Baseline/<configuração>` | Execuções da baseline |
+
+`Automation` é o nome curto da rodada mais recente:
 
 ```powershell
 python Tools\HumanMotion\hm_report.py suite Automation
@@ -111,6 +119,28 @@ python Tools\HumanMotion\hm_report.py suite Automation
 ```powershell
 python Tools\HumanMotion\hm_report.py suite Baseline/C_TelemetryOn
 ```
+
+Cada JSON traz a hora em UTC, o processo e a data dos módulos compilados. Se uma pasta misturar compilações, o relatório avisa.
+
+### Se o editor terminar no meio
+
+O diário guarda o resultado inteiro de cada teste concluído. Um início sem fim identifica o teste interrompido, cujas amostras se perdem. Para ver o que aconteceu, e para montar o relatório só com o diário:
+
+```powershell
+python Tools\HumanMotion\hm_report.py journal <data>_<PID>.jsonl
+```
+
+```powershell
+python Tools\HumanMotion\hm_report.py suite Journal/<data>_<PID>.jsonl
+```
+
+Para acompanhar memória e registrar o motivo de um encerramento, deixe este comando aberto durante os testes. Ele só observa:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File Tools\Watch-Editor.ps1
+```
+
+Ele grava em `Saved/HumanMotion/Logs`. Se o editor terminar, reúne o código de saída, os *crash dumps* e os eventos do Windows, inclusive os do Microsoft Defender.
 
 ## Acrescentar um teste
 

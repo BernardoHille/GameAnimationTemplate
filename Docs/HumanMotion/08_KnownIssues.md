@@ -19,7 +19,7 @@ Mediana de 3 execuções no pior pé, com mínimo e máximo quando diferem. Em n
 
 Os outros 22 testes ficam dentro dos três limites. A tabela completa está em [07_PerformanceBaseline.md](07_PerformanceBaseline.md).
 
-Esses valores estão gravados em `Plugins/HumanMotionGASP/Config/Game.ini`, com os dos outros testes. Uma medida acima do limite, mas até 10% acima do pior valor do original, resulta em `KnownLimitation`: o defeito já existia. Além disso o resultado é `QualityConcern`: a causa está no que foi alterado.
+Esses valores estão gravados em `Plugins/HumanMotionGASP/Config/Game.ini`, com os dos outros testes. Uma medida acima do limite, mas até 10% acima do pior valor do original, resulta em `KnownLimitation`: o defeito já existia. Além disso o resultado é `QualityConcern`: a causa está no que foi alterado ou na cadência da medição, e a seção Medição diz como distinguir.
 
 ### O que acontece em cada caso
 
@@ -37,8 +37,22 @@ Esses valores estão gravados em `Plugins/HumanMotionGASP/Config/Game.ini`, com 
 | O jerk é da cápsula, não do corpo | Picos no início e no fim são esperados |
 | A medição por `Automation` ocorre no editor | Os tempos incluem o custo do editor e não representam um jogo empacotado |
 | Nenhuma medição em build empacotado | Desempenho final desconhecido |
+| Por `Automation` há quadros isolados de 19 a 27 ms; na baseline a cadência é regular | A pose em que cada passo cai muda, e os valores no limite variam de uma rodada para outra. Um `QualityConcern` só indica regressão se se repetir com cadência regular, no derivado e não no original (`run_baseline.py`) |
 | Um personagem por vez | O custo com muitos personagens não foi medido |
 | Com o personagem Mover, as curvas de contato são indisponíveis no perfil atual | O contato passa a ser geométrico. Um perfil próprio para o Mover ainda não existe |
+
+### O que a cadência faz com os limites
+
+Quatro testes deram `QualityConcern` por `Automation` na compilação final. Para saber se a causa era o personagem derivado, os mesmos atrasos artificiais, em cerca de 2% dos quadros, foram aplicados ao original e ao derivado:
+
+| Teste e medida | Limite aceito | Original, cadência regular | Original, com atrasos | Derivado, com atrasos |
+|---|---:|---:|---:|---:|
+| HM_022, penetração p95 (cm) | 10,1 | 9,2 | 13,5 a 16,6 em 8 repetições | 4,8 a 16,6 em 8 repetições |
+| HM_029, deslocamento por apoio (cm) | 3,0 | 2,4 | 3,9 e 2,5 | 2,5 e 2,6 |
+| HM_030, deslizamento p95 (cm/s) | 44,0 | 39,5 a 40,0 | 68,2 e 86,9 | 40,7 e 40,4 |
+| HM_025, deslocamento por apoio (cm) | 3,4 | 3,1 | 3,1 e 3,3 | 2,9 e 2,2 |
+
+Nos três primeiros, o original também passa do limite: a ressalva vem da cadência. No HM_025, a ressalva apareceu uma vez (4,7 cm) e não se repetiu em nenhuma das cinco execuções seguintes do derivado; com 3 apoios por execução, a mediana é instável.
 
 ## Laboratório
 
@@ -46,9 +60,37 @@ Esses valores estão gravados em `Plugins/HumanMotionGASP/Config/Game.ini`, com 
 |---|---|
 | As zonas 6, 7 e 8 são cenário preparado, sem comportamento novo | Percepção espacial, interação e física são das próximas fases |
 | Blocos comuns não acionam transposição | O sistema da Epic só reconhece `LevelBlock_Traversable`. Está assim no original |
-| Vídeo sai como sequência de imagens | Juntar em vídeo exige ferramenta externa, que não foi instalada |
+| Vídeo sai como sequência de imagens | O projeto não instala um codificador. Com o ffmpeg, o comando está em [03_AnimationLab.md](03_AnimationLab.md) |
+| A sequência de imagens não inclui o HUD | Para mostrar o HUD em vídeo, grave a tela por fora do projeto |
 | A sequência de imagens é mais lenta que o tempo real | Nenhum quadro é perdido, mas não serve para medir desempenho |
 | Os comandos do laboratório só existem no teclado | Gamepad não foi testado |
+
+## Microsoft Defender encerra o editor
+
+**Sintoma.** O editor some durante os testes. O log para no meio, sem mensagem de erro, *crash dump* ou evento nos logs *Application* e *System*. O código de saída é 0.
+
+**Causa, confirmada pelo registro do Windows.** O Defender classificou o editor como `Behavior:Win32/Ransomware!GenRemote.X1` e o encerrou. Aconteceu duas vezes em 25/12/2026: às 15:25:49, no início do HM_008, e às 17:24:49, no início do HM_017. O registro cita o PID exato do editor nas duas. `UnrealEditor.exe` tem assinatura válida da Epic e nenhum arquivo foi removido, o que indica falso positivo.
+
+Para conferir:
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational'; Id=1116,1117} | Select-Object TimeCreated, Message -First 4 | Format-List
+```
+
+**O que as duas ocorrências têm em comum.** Nas duas, a detecção veio menos de 100 ms depois da gravação dos resultados de um teste, com o editor iniciado pelo nosso script e resultados antigos sendo substituídos:
+
+| Editor iniciado por | Resultados | Testes | Encerrado? |
+|---|---|---:|---|
+| `Start-Editor.ps1`, por WMI | Arquivos novos em 252; 5 substituídos | 257 | Não |
+| Usuário, pela interface | Substituíam os anteriores | 27 | Não |
+| `Start-Editor.ps1`, por WMI | Substituíam os anteriores | 7 | **Sim** |
+| `Start-Editor.ps1`, por WMI | Substituíam os anteriores | 16 | **Sim** |
+
+**O que mudou no projeto.** Os testes não substituem mais resultados: cada processo do editor grava em pasta própria. E o script abre o editor de forma comum, sem WMI. As duas mudanças valem por si: a primeira também impede misturar compilações.
+
+**O que não se sabe.** A regra do Defender não é pública. A combinação acima é a explicação mais provável, mas as duas mudanças foram feitas juntas e não se sabe qual delas bastaria. O encerramento pode voltar.
+
+**O que não foi feito.** Nenhuma exclusão ou configuração do Defender foi alterada. Excluir o editor da verificação reduz a proteção da máquina, e essa decisão é do proprietário. Uma alternativa que não reduz a proteção é enviar o caso à Microsoft como falso positivo: <https://www.microsoft.com/wdsi/filesubmission>.
 
 ## Editor e ferramentas
 
