@@ -1,0 +1,2107 @@
+// Copyright (c) 2026 BernardoHille. Todos os direitos reservados.
+
+#include "HMTestRunnerSubsystem.h"
+
+#include "Animation/AnimInstance.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Debug/HMDebugDrawComponent.h"
+#include "Debug/HMDebugHUDWidget.h"
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
+#include "Editor.h"
+#include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
+#include "Engine/World.h"
+#include "EnhancedInputSubsystems.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/GameModeBase.h"
+#include "GameFramework/NavMovementComponent.h"
+#include "GameFramework/PawnMovementComponent.h"
+#include "GameFramework/PlayerController.h"
+#include "GameFramework/WorldSettings.h"
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformMisc.h"
+#include "HAL/PlatformTime.h"
+#include "HMPerformanceRecorder.h"
+#include "HMPoseSearchWarmup.h"
+#include "HMTestLibrary.h"
+#include "HMTestSettings.h"
+#include "HumanMotionLog.h"
+#include "Input/HMInputProfile.h"
+#include "InputAction.h"
+#include "InputActionValue.h"
+#include "Lab/HMLabDirector.h"
+#include "Lab/HMLabZone.h"
+#include "Misc/App.h"
+#include "Misc/DateTime.h"
+#include "Misc/EngineVersion.h"
+#include "Misc/Paths.h"
+#include "RHIGlobals.h"
+#include "Telemetry/HMCharacterTelemetryComponent.h"
+#include "Telemetry/HMSkeletonProfile.h"
+#include "Telemetry/HMTelemetryExporter.h"
+
+#include UE_INLINE_GENERATED_CPP_BY_NAME(HMTestRunnerSubsystem)
+
+namespace HumanMotion::TestRunnerPrivate
+{
+	// Tempos reais, em segundos.
+	constexpr double ControllerTimeout = 15.0;
+	constexpr double IndexTimeout = 90.0;
+	constexpr double PawnReadyTimeout = 10.0;
+
+	// Tempos de jogo, em segundos.
+	constexpr double SettleSeconds = 1.0;
+	constexpr double StopHoldSeconds = 0.5;
+	constexpr double MaxStopSeconds = 3.0;
+	constexpr double CrouchRetrySeconds = 0.5;
+	/** Tempo mínimo de vida antes de confiar em um personagem sem UNavMovementComponent. */
+	constexpr double MinPawnAge = 0.25;
+
+	constexpr double StopSpeed = 5.0;
+	/** Folga acima do piso ao criar o personagem, para não nascer interpenetrado. cm. */
+	constexpr double SpawnClearance = 5.0;
+	constexpr double StartTolerance = 1.0;
+	constexpr double SettleDriftTolerance = 5.0;
+	constexpr double HitchSeconds = 0.1;
+	/** Os primeiros quadros de uma sessão ainda pagam o início da gravação e não entram nas métricas dos pés. s. */
+	constexpr double HitchWarmupSeconds = 0.25;
+	constexpr int32 MaxAttempts = 3;
+	constexpr int32 MaxCrouchAttempts = 3;
+
+	/**
+	 * Um toque emitido no tick N é avaliado em N+1; só em N+2 a ação volta a ser avaliada solta. Com menos que isso dois
+	 * toques virariam uma única pressão.
+	 */
+	constexpr uint64 MinTicksBetweenPresses = 2;
+
+	constexpr double CircleYawRate = 90.0;
+	/** Afastamento a partir do qual a corrida circular recomeça do marcador, para não sair da área livre. cm. */
+	constexpr double MaxCircleDrift = 1500.0;
+	constexpr int32 MaxArmCorrections = 5;
+
+	const TCHAR* const StepEvent = TEXT("Step");
+	/** Fecha o último passo: sem isto as amostras da parada contariam como parte dele. */
+	const TCHAR* const FinishingLabel = TEXT("Finishing");
+	const TCHAR* const ConsoleTag = TEXT("HumanMotionTests");
+
+	template <typename EnumType>
+	FString NameOf(const EnumType Value)
+	{
+		return StaticEnum<EnumType>()->GetNameStringByValue(static_cast<int64>(Value));
+	}
+
+	/** O JSON distingue "não há" (null) de texto vazio. */
+	TSharedPtr<FJsonValue> TextOrNull(const FString& Text)
+	{
+		if (Text.IsEmpty())
+		{
+			return MakeShared<FJsonValueNull>();
+		}
+		return MakeShared<FJsonValueString>(Text);
+	}
+
+	TArray<TSharedPtr<FJsonValue>> ToJsonArray(const TArray<FString>& Texts)
+	{
+		TArray<TSharedPtr<FJsonValue>> Values;
+		Values.Reserve(Texts.Num());
+		for (const FString& Text : Texts)
+		{
+			Values.Add(MakeShared<FJsonValueString>(Text));
+		}
+		return Values;
+	}
+
+	FString GetMapName(const UWorld* World)
+	{
+		return World ? UWorld::RemovePIEPrefix(World->GetOutermost()->GetName()) : FString();
+	}
+
+	/** Dados de um benchmark sem nenhuma referência a UObject: atravessam para a thread que grava. */
+	struct FBenchmarkRows
+	{
+		TArray<FString> ArmNames;
+		TArray<int32> ArmPositions;
+		TArray<FHMPerfFrame> Frames;
+		TArray<double> TelemetryCosts;
+	};
+
+	FString BuildBenchmarkCsv(const FBenchmarkRows& Rows)
+	{
+		// O motor devolve 0 para um tempo que não mediu (GPU sem consulta, RHI sem thread própria).
+		const auto Cell = [](const double Milliseconds)
+		{
+			return Milliseconds > 0.0 ? FString::Printf(TEXT("%.4f"), Milliseconds) : FString();
+		};
+
+		FString Csv;
+		Csv.Reserve(96 * (Rows.Frames.Num() + 1));
+		Csv += TEXT("arm,block,order,frame_ms,game_ms,render_ms,rhi_ms,gpu_ms,gc,telemetry_ms\n");
+		for (int32 Index = 0; Index < Rows.Frames.Num(); ++Index)
+		{
+			const FHMPerfFrame& Frame = Rows.Frames[Index];
+			const double Cost = Rows.TelemetryCosts.IsValidIndex(Index) ? Rows.TelemetryCosts[Index] : -1.0;
+			const FString CostCell = Cost >= 0.0 ? FString::Printf(TEXT("%.4f"), Cost) : FString();
+			Csv += FString::Printf(TEXT("%s,%d,%d,%s,%s,%s,%s,%s,%d,%s\n"),
+				*Rows.ArmNames[Frame.Arm], Frame.Block, Rows.ArmPositions[Frame.Block * Rows.ArmNames.Num() + Frame.Arm],
+				*Cell(Frame.Frame), *Cell(Frame.GameThread), *Cell(Frame.RenderThread), *Cell(Frame.RHIThread), *Cell(Frame.GPU),
+				Frame.bGarbageCollected ? 1 : 0, *CostCell);
+		}
+		return Csv;
+	}
+}
+
+// --- API pública ---
+
+void UHMTestRunnerSubsystem::Configure(UHMInputProfile* InInputProfile, UHMSkeletonProfile* InSkeletonProfile)
+{
+	if (IsRunning())
+	{
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("Os perfis não podem mudar com um teste em execução."));
+		return;
+	}
+	InputProfile = InInputProfile;
+	SkeletonProfile = InSkeletonProfile;
+}
+
+bool UHMTestRunnerSubsystem::ConfigureFromSettings()
+{
+	const UHMTestSettings* Settings = GetDefault<UHMTestSettings>();
+	UHMInputProfile* LoadedInput = Settings->InputProfile.LoadSynchronous();
+	UHMSkeletonProfile* LoadedSkeleton = Settings->SkeletonProfile.LoadSynchronous();
+	if (!LoadedInput || !LoadedSkeleton)
+	{
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("Perfis das configurações não carregados: entrada \"%s\", esqueleto \"%s\"."),
+			*Settings->InputProfile.ToString(), *Settings->SkeletonProfile.ToString());
+		return false;
+	}
+	InputProfile = LoadedInput;
+	SkeletonProfile = LoadedSkeleton;
+	return true;
+}
+
+TArray<FName> UHMTestRunnerSubsystem::GetTestIds()
+{
+	TArray<FName> Ids;
+	for (const FHMTestDefinition& Test : FHMTestLibrary::GetAll())
+	{
+		Ids.Add(Test.Id);
+	}
+	return Ids;
+}
+
+bool UHMTestRunnerSubsystem::StartTest(const FName Id, const FHMTestOptions& Options)
+{
+	const UWorld* World = GetWorld();
+	if (IsRunning() || !World || World->bIsTearingDown)
+	{
+		Result.Message = FString::Printf(TEXT("%s não iniciado: %s."), *Id.ToString(),
+			IsRunning() ? TEXT("já há um teste ou benchmark em execução") : TEXT("o mundo está sendo encerrado"));
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("%s"), *Result.Message);
+		return false;
+	}
+
+	Result = FHMTestResult();
+	Result.Id = Id;
+	const FHMTestDefinition* Found = FHMTestLibrary::Find(Id);
+	if (!Found)
+	{
+		Result.Message = FString::Printf(TEXT("Teste desconhecido: %s."), *Id.ToString());
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("%s"), *Result.Message);
+		return false;
+	}
+	Result.Title = Found->Title;
+	// A pasta é relativa a Saved/HumanMotion; nada pode ser gravado fora dela.
+	if (Options.OutputSubfolder.Contains(TEXT("..")) || !FPaths::IsRelative(Options.OutputSubfolder))
+	{
+		Result.Message = FString::Printf(TEXT("Pasta de saída inválida: \"%s\"."), *Options.OutputSubfolder);
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("%s"), *Result.Message);
+		return false;
+	}
+
+	Definition = Found;
+	ActiveOptions = Options;
+	bBenchmarkRequested = false;
+	BeginPreparing();
+	return true;
+}
+
+bool UHMTestRunnerSubsystem::StartBenchmark(const FHMBenchmarkOptions& Options)
+{
+	const UWorld* World = GetWorld();
+	FString Error;
+	TSet<FName> Names;
+	if (IsRunning())
+	{
+		Error = TEXT("já há um teste ou benchmark em execução");
+	}
+	else if (!World || World->bIsTearingDown)
+	{
+		Error = TEXT("o mundo está sendo encerrado");
+	}
+	else if (Options.Arms.IsEmpty() || Options.Blocks <= 0 || Options.FramesPerArm <= 0)
+	{
+		Error = TEXT("são necessários ao menos uma configuração, um bloco e um frame");
+	}
+	else
+	{
+		for (const FHMBenchmarkArm& Arm : Options.Arms)
+		{
+			// O nome identifica as linhas no CSV: repetido, misturaria duas configurações sem aviso.
+			if (Arm.Name.IsNone() || Names.Contains(Arm.Name))
+			{
+				Error = FString::Printf(TEXT("nome de configuração vazio ou repetido (%s)"), *Arm.Name.ToString());
+				break;
+			}
+			Names.Add(Arm.Name);
+		}
+	}
+	if (!Error.IsEmpty())
+	{
+		Result.Message = FString::Printf(TEXT("Benchmark não iniciado: %s."), *Error);
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("%s"), *Result.Message);
+		return false;
+	}
+
+	Result = FHMTestResult();
+	Result.Id = FName(*Options.Name);
+	Result.Title = TEXT("Benchmark");
+	BenchmarkFile.Reset();
+	Definition = nullptr;
+	ActiveBenchmark = Options;
+	bBenchmarkRequested = true;
+	BeginPreparing();
+	return true;
+}
+
+void UHMTestRunnerSubsystem::Abort(const FString& Reason)
+{
+	if (IsRunning())
+	{
+		Fail(EHMExecutionStatus::InfrastructureFailure, FString::Printf(TEXT("Interrompido: %s"), *Reason));
+	}
+}
+
+float UHMTestRunnerSubsystem::GetProgress() const
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	double Progress = 0.0;
+	switch (Phase)
+	{
+	case EPhase::Idle:
+		return Result.Execution == EHMExecutionStatus::NotRun ? 0.0f : 1.0f;
+	case EPhase::Preparing:
+		return 0.0f;
+	case EPhase::Benchmarking:
+		{
+			const double Total = static_cast<double>(ActiveBenchmark.Blocks) * ActiveBenchmark.Arms.Num();
+			Progress = bWritingBenchmark ? 1.0 : (static_cast<double>(BlockIndex) * ActiveBenchmark.Arms.Num() + OrderIndex) / Total;
+			break;
+		}
+	default:
+		{
+			double Elapsed = PhaseTime;
+			if (Phase == EPhase::Running)
+			{
+				Elapsed = SettleSeconds + StepTime;
+				for (int32 Index = 0; Index < StepIndex; ++Index)
+				{
+					Elapsed += Definition->Steps[Index].Duration;
+				}
+			}
+			else if (Phase == EPhase::Finishing)
+			{
+				Elapsed = SettleSeconds + Definition->GetDuration() + PhaseTime;
+			}
+			Progress = Elapsed / (SettleSeconds + Definition->GetDuration() + MaxStopSeconds);
+			break;
+		}
+	}
+	return static_cast<float>(FMath::Clamp(Progress, 0.0, 1.0));
+}
+
+TStatId UHMTestRunnerSubsystem::GetStatId() const
+{
+	RETURN_QUICK_DECLARE_CYCLE_STAT(UHMTestRunnerSubsystem, STATGROUP_Tickables);
+}
+
+bool UHMTestRunnerSubsystem::DoesSupportWorldType(const EWorldType::Type WorldType) const
+{
+	return WorldType == EWorldType::PIE || WorldType == EWorldType::Game;
+}
+
+void UHMTestRunnerSubsystem::Deinitialize()
+{
+	Abort(TEXT("o mundo foi encerrado"));
+	Super::Deinitialize();
+}
+
+void UHMTestRunnerSubsystem::HandleWorldTearDown(UWorld* World)
+{
+	if (World == GetWorld())
+	{
+		// Aqui os atores ainda estão vivos; em Deinitialize já não estariam.
+		Abort(TEXT("a sessão de jogo terminou"));
+	}
+}
+
+void UHMTestRunnerSubsystem::Tick(const float DeltaTime)
+{
+	Super::Tick(DeltaTime);
+	if (Phase == EPhase::Idle)
+	{
+		return;
+	}
+
+	++TickIndex;
+	FlushTaps();
+	if (Phase != EPhase::Preparing && Phase != EPhase::Benchmarking && !IsPawnCurrent())
+	{
+		Fail(EHMExecutionStatus::InfrastructureFailure, TEXT("O personagem foi destruído ou trocado durante o teste."));
+		return;
+	}
+
+	switch (Phase)
+	{
+	case EPhase::Preparing:
+		TickPreparing();
+		break;
+	case EPhase::Settling:
+		PhaseTime += DeltaTime;
+		SetButton(InputProfile->Strafe, bStrafing, Definition->bStrafe);
+		ApplyControlRotation();
+		if (PhaseTime >= HumanMotion::TestRunnerPrivate::SettleSeconds)
+		{
+			BeginRunning();
+		}
+		break;
+	case EPhase::Running:
+		TickRunning(DeltaTime);
+		break;
+	case EPhase::Finishing:
+		TickFinishing(DeltaTime);
+		break;
+	case EPhase::Benchmarking:
+		TickBenchmark(DeltaTime);
+		break;
+	default:
+		break;
+	}
+}
+
+// --- Preparação ---
+
+void UHMTestRunnerSubsystem::BeginPreparing()
+{
+	TickIndex = 0;
+	LastButtonTick = 0;
+	LastPressTick.Reset();
+	PendingTaps.Reset();
+	Pawn.Reset();
+	Controller.Reset();
+	CurrentPawnClass = nullptr;
+	PawnTelemetry.Reset();
+	PawnDebugDraw.Reset();
+	StepIndex = INDEX_NONE;
+
+	Phase = EPhase::Preparing;
+	EnterStage(EPrepareStage::Controller);
+	TearDownHandle = FWorldDelegates::OnWorldBeginTearDown.AddUObject(this, &UHMTestRunnerSubsystem::HandleWorldTearDown);
+	DisableThrottling();
+}
+
+void UHMTestRunnerSubsystem::EnterStage(const EPrepareStage Stage)
+{
+	PrepareStage = Stage;
+	WaitStart = FPlatformTime::Seconds();
+}
+
+void UHMTestRunnerSubsystem::TickPreparing()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const double Waited = FPlatformTime::Seconds() - WaitStart;
+	FString Error;
+	switch (PrepareStage)
+	{
+	case EPrepareStage::Controller:
+		{
+			const UWorld* World = GetWorld();
+			APlayerController* Player = World->HasBegunPlay() ? World->GetFirstPlayerController() : nullptr;
+			if (Player && Player->GetLocalPlayer() && Player->GetPawn())
+			{
+				Controller = Player;
+				InitialPawnClass = Player->GetPawn()->GetClass();
+				// Resolvido uma vez: "o pawn atual" passaria a depender de qual configuração rodou antes.
+				for (FHMBenchmarkArm& Arm : ActiveBenchmark.Arms)
+				{
+					if (bBenchmarkRequested && !Arm.PawnClass)
+					{
+						Arm.PawnClass = Player->GetPawn()->GetClass();
+					}
+				}
+				EnterStage(EPrepareStage::Requirements);
+			}
+			else if (Waited > ControllerTimeout)
+			{
+				Fail(EHMExecutionStatus::Blocked, TEXT("Não há jogador local com personagem neste mundo."));
+			}
+			break;
+		}
+
+	case EPrepareStage::Requirements:
+		{
+			EHMExecutionStatus Status = EHMExecutionStatus::Blocked;
+			if (!CheckRequirements(Status, Error))
+			{
+				Fail(Status, Error);
+				return;
+			}
+			EnterStage(bIndexesReady ? EPrepareStage::Spawn : EPrepareStage::Indexes);
+			break;
+		}
+
+	case EPrepareStage::Indexes:
+		{
+			int32 Pending = 0;
+			int32 Total = 0;
+			const EHMIndexStatus Status = UHMPoseSearchWarmup::RequestIndexes(GetDefault<UHMTestSettings>()->PoseSearchDatabaseFolders, Pending, Total);
+			if (Status == EHMIndexStatus::Ready)
+			{
+				bIndexesReady = true;
+				EnterStage(EPrepareStage::Spawn);
+			}
+			else if (Status == EHMIndexStatus::Failed || Waited > IndexTimeout)
+			{
+				Fail(EHMExecutionStatus::Blocked, FString::Printf(TEXT("Índices de Pose Search %s: %d de %d pendentes após %.0f s."),
+					Status == EHMIndexStatus::Failed ? TEXT("com falha") : TEXT("não ficaram prontos"), Pending, Total, Waited));
+			}
+			break;
+		}
+
+	case EPrepareStage::Spawn:
+		if (!EnsurePawn(bBenchmarkRequested ? ActiveBenchmark.Arms[0].PawnClass : ActiveOptions.PawnClass, Error))
+		{
+			Fail(EHMExecutionStatus::Blocked, Error);
+			return;
+		}
+		EnterStage(EPrepareStage::Pawn);
+		break;
+
+	case EPrepareStage::Pawn:
+		if (!IsPawnCurrent())
+		{
+			Fail(EHMExecutionStatus::InfrastructureFailure, TEXT("O personagem foi destruído ou trocado durante a preparação."));
+		}
+		else if (IsPawnReady(Error))
+		{
+			if (bBenchmarkRequested)
+			{
+				BeginBenchmark();
+			}
+			else
+			{
+				BeginSettling();
+			}
+		}
+		else if (Waited > PawnReadyTimeout)
+		{
+			Fail(EHMExecutionStatus::Blocked, FString::Printf(TEXT("O personagem não ficou pronto em %.0f s: %s."), PawnReadyTimeout, *Error));
+		}
+		break;
+	}
+}
+
+bool UHMTestRunnerSubsystem::CheckRequirements(EHMExecutionStatus& OutStatus, FString& OutError)
+{
+	OutStatus = EHMExecutionStatus::Blocked;
+	if ((!InputProfile || !SkeletonProfile) && !ConfigureFromSettings())
+	{
+		OutError = TEXT("Os perfis de entrada e de esqueleto não foram configurados nem puderam ser carregados das configurações.");
+		return false;
+	}
+
+	const UWorld* World = GetWorld();
+	const FName MarkerId = bBenchmarkRequested ? ActiveBenchmark.StartMarker : Definition->StartMarker;
+	const AHMLabMarker* Marker = AHMLabMarker::Find(World, MarkerId);
+	if (!Marker)
+	{
+		OutError = FString::Printf(TEXT("O marcador %s não existe no mapa %s."), *MarkerId.ToString(),
+			*HumanMotion::TestRunnerPrivate::GetMapName(World));
+		return false;
+	}
+	StartTransform = FTransform(FRotator(0.0, Marker->GetActorRotation().Yaw, 0.0), Marker->GetActorLocation());
+
+	TArray<FString> Missing;
+	const auto Require = [&Missing](const bool bNeeded, const UInputAction* Action, const TCHAR* Description)
+	{
+		if (bNeeded && !Action)
+		{
+			Missing.Add(Description);
+		}
+	};
+	if (bBenchmarkRequested)
+	{
+		Require(true, InputProfile->MoveAction, TEXT("mover"));
+	}
+	else
+	{
+		bool bNeedsMove = false;
+		bool bNeedsWalk = EnumHasAnyFlags(Definition->Requires, EHMTestCapability::Walk);
+		bool bNeedsSprint = EnumHasAnyFlags(Definition->Requires, EHMTestCapability::Sprint);
+		bool bNeedsCrouch = EnumHasAnyFlags(Definition->Requires, EHMTestCapability::Crouch);
+		bool bNeedsJump = EnumHasAnyFlags(Definition->Requires, EHMTestCapability::Jump);
+		bool bNeedsTraverse = EnumHasAnyFlags(Definition->Requires, EHMTestCapability::Traverse);
+		for (const FHMTestStep& Step : Definition->Steps)
+		{
+			bNeedsMove |= !Step.Move.IsNearlyZero();
+			bNeedsWalk |= Step.bWalk;
+			bNeedsSprint |= Step.bSprint;
+			bNeedsCrouch |= Step.bCrouch;
+			bNeedsJump |= Step.bJump;
+			bNeedsTraverse |= Step.bTraverse;
+		}
+		Require(bNeedsMove, InputProfile->MoveAction, TEXT("mover"));
+		Require(bNeedsWalk, InputProfile->Walk.Action, TEXT("andar"));
+		Require(bNeedsSprint, InputProfile->Sprint.Action, TEXT("sprint"));
+		Require(bNeedsCrouch, InputProfile->Crouch.Action, TEXT("agachar"));
+		Require(bNeedsJump, InputProfile->Jump.Action, TEXT("pular"));
+		Require(bNeedsTraverse, InputProfile->Traverse.Action, TEXT("transpor"));
+		Require(Definition->bStrafe != InputProfile->bStartsInStrafe, InputProfile->Strafe.Action, TEXT("alternar strafe"));
+	}
+	if (!Missing.IsEmpty())
+	{
+		OutStatus = EHMExecutionStatus::Unsupported;
+		OutError = FString::Printf(TEXT("O perfil de entrada não oferece: %s."), *FString::Join(Missing, TEXT(", ")));
+		return false;
+	}
+	return true;
+}
+
+bool UHMTestRunnerSubsystem::EnsurePawn(const TSubclassOf<APawn> PawnClass, FString& OutError)
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const UWorld* World = GetWorld();
+	AGameModeBase* GameMode = World ? World->GetAuthGameMode() : nullptr;
+	APlayerController* Player = Controller.Get();
+	if (!GameMode || !Player)
+	{
+		OutError = TEXT("Sem GameMode ou controlador para criar o personagem.");
+		return false;
+	}
+
+	ReleaseInput();
+	APawn* OldPawn = Player->GetPawn();
+	const TSubclassOf<APawn> DesiredClass = PawnClass ? PawnClass : TSubclassOf<APawn>(OldPawn ? OldPawn->GetClass() : nullptr);
+	if (!DesiredClass)
+	{
+		OutError = TEXT("O jogador ficou sem personagem e nenhuma classe foi indicada.");
+		return false;
+	}
+
+	const double HalfHeight = DesiredClass.GetDefaultObject()->GetDefaultHalfHeight();
+	FTransform SpawnTransform = StartTransform;
+	SpawnTransform.AddToTranslation(FVector(0.0, 0.0, HalfHeight + SpawnClearance));
+
+	// O GameMode reaproveita um personagem existente; para um estado realmente novo, o antigo precisa sair antes.
+	if (OldPawn && !OldPawn->Destroy())
+	{
+		OutError = FString::Printf(TEXT("O personagem %s não pôde ser destruído."), *OldPawn->GetName());
+		return false;
+	}
+	{
+		const TGuardValue<TSubclassOf<APawn>> ClassGuard(GameMode->DefaultPawnClass, DesiredClass);
+		GameMode->RestartPlayerAtTransform(Player, SpawnTransform);
+	}
+
+	APawn* NewPawn = Player->GetPawn();
+	if (!NewPawn)
+	{
+		OutError = FString::Printf(TEXT("%s não criou o personagem %s em %s."), *GameMode->GetClass()->GetName(), *DesiredClass->GetName(),
+			*StartTransform.GetLocation().ToCompactString());
+		return false;
+	}
+	if (NewPawn->GetClass() != DesiredClass.Get())
+	{
+		// O GameMode pode escolher a classe por conta própria. Medir outro personagem seria pior do que não medir.
+		OutError = FString::Printf(TEXT("%s criou %s em vez de %s: ele escolhe a classe do personagem por conta própria."),
+			*GameMode->GetClass()->GetName(), *NewPawn->GetClass()->GetName(), *DesiredClass->GetName());
+		return false;
+	}
+
+	Pawn = NewPawn;
+	CurrentPawnClass = DesiredClass;
+	bWalking = false;
+	bSprinting = false;
+	bCrouching = false;
+	bStrafing = InputProfile->bStartsInStrafe;
+	LastPressTick.Reset();
+
+	// Lidos agora, antes que o diretor do laboratório configure o personagem novo.
+	PawnTelemetry = NewPawn->FindComponentByClass<UHMCharacterTelemetryComponent>();
+	PawnTelemetryLevel = PawnTelemetry.IsValid() ? PawnTelemetry->GetTelemetryLevel() : EHMTelemetryLevel::Off;
+	PawnDebugDraw = NewPawn->FindComponentByClass<UHMDebugDrawComponent>();
+	bPawnDebugDraw = PawnDebugDraw.IsValid() && PawnDebugDraw->IsDrawEnabled();
+
+	// A altura padrão vem da classe e pode não conhecer uma colisão criada por Blueprint; o ator criado conhece.
+	const double ActualHalfHeight = NewPawn->GetSimpleCollisionHalfHeight();
+	if (GetDistanceFromStart() > StartTolerance || FMath::Abs(ActualHalfHeight - HalfHeight) > StartTolerance)
+	{
+		if (!PlaceAtStart())
+		{
+			OutError = FString::Printf(TEXT("%s não cabe no ponto de partida %s."), *DesiredClass->GetName(),
+				*StartTransform.GetLocation().ToCompactString());
+			return false;
+		}
+	}
+	else
+	{
+		ControlYaw = StartTransform.Rotator().Yaw;
+		ApplyControlRotation();
+	}
+	return true;
+}
+
+bool UHMTestRunnerSubsystem::IsPawnCurrent() const
+{
+	const APawn* Subject = Pawn.Get();
+	const APlayerController* Player = Controller.Get();
+	return Subject && Player && !Subject->IsActorBeingDestroyed() && Player->GetPawn() == Subject;
+}
+
+bool UHMTestRunnerSubsystem::IsPawnReady(FString& OutReason) const
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const APawn* Subject = Pawn.Get();
+	if (!Subject || !Subject->HasActorBegunPlay() || !GetInputSubsystem())
+	{
+		OutReason = TEXT("o personagem ainda não iniciou ou não há Enhanced Input");
+		return false;
+	}
+
+	if (const UNavMovementComponent* Movement = Cast<UNavMovementComponent>(Subject->GetMovementComponent()))
+	{
+		if (!Movement->IsMovingOnGround())
+		{
+			OutReason = TEXT("ele não está apoiado no piso");
+			return false;
+		}
+	}
+	else if (Subject->GetGameTimeSinceCreation() < MinPawnAge || FMath::Abs(Subject->GetVelocity().Z) > StopSpeed)
+	{
+		OutReason = TEXT("ele ainda está em movimento vertical");
+		return false;
+	}
+
+	TArray<USkeletalMeshComponent*> Meshes;
+	Subject->GetComponents(Meshes);
+	for (const USkeletalMeshComponent* Mesh : Meshes)
+	{
+		const UAnimInstance* AnimInstance = Mesh->GetAnimInstance();
+		if (AnimInstance && AnimInstance->GetUpdateCounter().HasEverBeenUpdated())
+		{
+			return true;
+		}
+	}
+	OutReason = TEXT("a animação ainda não foi avaliada");
+	return false;
+}
+
+double UHMTestRunnerSubsystem::GetDistanceFromStart() const
+{
+	const APawn* Subject = Pawn.Get();
+	return Subject ? FVector::Dist2D(Subject->GetActorLocation(), StartTransform.GetLocation()) : 0.0;
+}
+
+bool UHMTestRunnerSubsystem::PlaceAtStart()
+{
+	APawn* Subject = Pawn.Get();
+	if (!Subject)
+	{
+		return false;
+	}
+	const FRotator Rotation = StartTransform.Rotator();
+	const FVector Location = StartTransform.GetLocation()
+		+ FVector(0.0, 0.0, Subject->GetSimpleCollisionHalfHeight() + HumanMotion::TestRunnerPrivate::SpawnClearance);
+	const bool bPlaced = Subject->TeleportTo(Location, Rotation, false, false);
+	if (UPawnMovementComponent* Movement = Subject->GetMovementComponent())
+	{
+		Movement->StopMovementImmediately();
+	}
+	for (UHMCharacterTelemetryComponent* Observer : { Telemetry.Get(), PawnTelemetry.Get() })
+	{
+		if (Observer && Observer->GetTelemetryLevel() != EHMTelemetryLevel::Off)
+		{
+			Observer->NotifyTeleport();
+		}
+	}
+	ControlYaw = Rotation.Yaw;
+	ApplyControlRotation();
+	return bPlaced;
+}
+
+void UHMTestRunnerSubsystem::ApplyControlRotation() const
+{
+	if (APlayerController* Player = Controller.Get())
+	{
+		Player->SetControlRotation(FRotator(0.0, FRotator::NormalizeAxis(ControlYaw), 0.0));
+	}
+}
+
+void UHMTestRunnerSubsystem::EnsureTelemetryHost()
+{
+	if (!Telemetry || !IsValid(TelemetryHost))
+	{
+		FActorSpawnParameters Parameters;
+		Parameters.ObjectFlags |= RF_Transient;
+		Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		TelemetryHost = GetWorld()->SpawnActor<AActor>(AActor::StaticClass(), FTransform::Identity, Parameters);
+		if (!TelemetryHost)
+		{
+			Telemetry = nullptr;
+			return;
+		}
+		Telemetry = NewObject<UHMCharacterTelemetryComponent>(TelemetryHost, TEXT("Telemetry"), RF_Transient);
+		Telemetry->RegisterComponent();
+	}
+	Telemetry->SetSkeletonProfile(SkeletonProfile);
+	Telemetry->SetObservedActor(Pawn.Get());
+}
+
+// --- Execução do teste ---
+
+void UHMTestRunnerSubsystem::BeginSettling()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	// A coleta de lixo periódica do motor (61 s) custa cerca de 100 ms e cairia no meio de algum teste. Pedida aqui, ela
+	// acontece com o personagem parado, antes da sessão, e o contador recomeça.
+	if (GEngine)
+	{
+		GEngine->ForceGarbageCollection(true);
+	}
+	SetFrameRateLimit(ActiveOptions.MaxFPS);
+	if (ActiveOptions.TelemetryLevel != EHMTelemetryLevel::Off)
+	{
+		EnsureTelemetryHost();
+		if (!Telemetry)
+		{
+			Fail(EHMExecutionStatus::InfrastructureFailure, TEXT("O observador da telemetria não pôde ser criado."));
+			return;
+		}
+		Telemetry->SetTelemetryLevel(ActiveOptions.TelemetryLevel);
+	}
+	if (GetDistanceFromStart() > StartTolerance && !PlaceAtStart())
+	{
+		Fail(EHMExecutionStatus::Blocked, TEXT("O personagem não coube no ponto de partida."));
+		return;
+	}
+	SetHUDTestName(FText::FromString(FString::Printf(TEXT("%s %s"), *Definition->Id.ToString(), *Definition->Title)));
+	Phase = EPhase::Settling;
+	PhaseTime = 0.0;
+}
+
+void UHMTestRunnerSubsystem::BeginRunning()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const double Drift = GetDistanceFromStart();
+	if (Drift > SettleDriftTolerance)
+	{
+		Result.Anomalies.Add(FString::Printf(TEXT("Sem entrada, o personagem se afastou %.1f cm do ponto de partida."), Drift));
+	}
+
+	if (Telemetry && ActiveOptions.TelemetryLevel != EHMTelemetryLevel::Off)
+	{
+		Telemetry->StartSession(Definition->Id);
+		Telemetry->AddMetadata(TEXT("testConfiguration"), ActiveOptions.Configuration.ToString());
+		Telemetry->AddMetadata(TEXT("testRunIndex"), FString::FromInt(ActiveOptions.RunIndex));
+		Telemetry->AddMetadata(TEXT("testMaxFps"), FString::SanitizeFloat(ActiveOptions.MaxFPS));
+		Telemetry->AddMetadata(TEXT("testStartMarker"), Definition->StartMarker.ToString());
+		Telemetry->AddMetadata(TEXT("testStrafe"), Definition->bStrafe ? TEXT("true") : TEXT("false"));
+	}
+
+	Phase = EPhase::Running;
+	PhaseTime = 0.0;
+	PreviousMove = FVector2D::ZeroVector;
+	if (Definition->Steps.IsEmpty())
+	{
+		BeginFinishing();
+		return;
+	}
+	BeginStep(0);
+	ApplyStep(Definition->Steps[0]);
+}
+
+void UHMTestRunnerSubsystem::TickRunning(const float DeltaTime)
+{
+	PhaseTime += DeltaTime;
+	// O excedente de um passo pertence ao seguinte; sem isto a duração do teste dependeria da taxa de quadros.
+	double Remaining = DeltaTime;
+	for (;;)
+	{
+		const FHMTestStep& Step = Definition->Steps[StepIndex];
+		const double Slice = FMath::Min(Remaining, FMath::Max(0.0, Step.Duration - StepTime));
+		ControlYaw += Step.ControlYawRate * Slice;
+		StepTime += Slice;
+		Remaining -= Slice;
+		if (StepTime < Step.Duration)
+		{
+			break;
+		}
+		if (StepIndex + 1 >= Definition->Steps.Num())
+		{
+			ApplyControlRotation();
+			BeginFinishing();
+			return;
+		}
+		BeginStep(StepIndex + 1);
+	}
+	ApplyStep(Definition->Steps[StepIndex]);
+}
+
+void UHMTestRunnerSubsystem::BeginStep(const int32 Index)
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	StepIndex = Index;
+	StepTime = 0.0;
+	CrouchAttempts = 0;
+	NextCrouchAttempt = 0.0;
+
+	const FHMTestStep& Step = Definition->Steps[Index];
+	const FString Label = Step.Label.ToString();
+	AddEvent(StepEvent, Label);
+
+	const bool bHadMove = !PreviousMove.IsNearlyZero();
+	const bool bHasMove = !Step.Move.IsNearlyZero();
+	if (bHasMove && !bHadMove)
+	{
+		AddEvent(HumanMotion::Events::InputStart, Label);
+	}
+	else if (!bHasMove && bHadMove)
+	{
+		AddEvent(HumanMotion::Events::InputRelease, Label);
+	}
+	else if (bHasMove && FVector2D::DotProduct(PreviousMove.GetSafeNormal(), Step.Move.GetSafeNormal()) < 0.999)
+	{
+		AddEvent(HumanMotion::Events::DirectionChange, Label);
+	}
+	PreviousMove = Step.Move;
+
+	const UInputAction* JumpAction = InputProfile->Jump.Action;
+	const UInputAction* TraverseAction = InputProfile->Traverse.Action;
+	if (Step.bJump)
+	{
+		Tap(JumpAction);
+	}
+	if (Step.bTraverse && !(Step.bJump && JumpAction == TraverseAction))
+	{
+		Tap(TraverseAction);
+	}
+}
+
+void UHMTestRunnerSubsystem::ApplyStep(const FHMTestStep& Step)
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	ApplyControlRotation();
+	if (Step.Move.IsNearlyZero())
+	{
+		Release(InputProfile->MoveAction);
+	}
+	else
+	{
+		Hold(InputProfile->MoveAction, FInputActionValue(Step.Move));
+	}
+
+	// O estado real do agachamento é visível; os demais só existem dentro do personagem e são contados a partir do
+	// estado conhecido em que ele nasceu.
+	const ACharacter* Character = Cast<ACharacter>(Pawn.Get());
+	const bool bCrouchObservable = Character && InputProfile->Crouch.Action && InputProfile->Crouch.Behavior == EHMButtonBehavior::Toggle;
+	if (bCrouchObservable)
+	{
+		bCrouching = Character->IsCrouched();
+		if (bCrouching != Step.bCrouch && CrouchAttempts == MaxCrouchAttempts && StepTime >= NextCrouchAttempt)
+		{
+			Result.Anomalies.Add(FString::Printf(TEXT("Agachar não obteve resposta após %d toques no passo %s."), MaxCrouchAttempts, *Step.Label.ToString()));
+			++CrouchAttempts;
+		}
+	}
+	const bool bMayCrouch = !bCrouchObservable || (CrouchAttempts < MaxCrouchAttempts && StepTime >= NextCrouchAttempt);
+
+	// Um comando por vez, saindo dos estados antigos antes de entrar nos novos: um personagem pode ignorar ou limpar uma
+	// marcha ao mudar outra, e a ordem entre ações do mesmo frame não é definida.
+	if (TickIndex < LastButtonTick + MinTicksBetweenPresses)
+	{
+		return;
+	}
+	struct FChange
+	{
+		const FHMButtonBinding& Binding;
+		bool& bCurrent;
+		bool bDesired;
+		bool bAllowed;
+	};
+	const FChange Changes[] =
+	{
+		{ InputProfile->Walk, bWalking, Step.bWalk, true },
+		{ InputProfile->Sprint, bSprinting, Step.bSprint, true },
+		{ InputProfile->Crouch, bCrouching, Step.bCrouch, bMayCrouch },
+	};
+	for (const bool bEntering : { false, true })
+	{
+		for (const FChange& Change : Changes)
+		{
+			if (!Change.bAllowed || !Change.Binding.Action || Change.bDesired != bEntering || Change.bCurrent == Change.bDesired)
+			{
+				continue;
+			}
+			SetButton(Change.Binding, Change.bCurrent, Change.bDesired);
+			if (&Change.bCurrent == &bCrouching)
+			{
+				++CrouchAttempts;
+				NextCrouchAttempt = StepTime + CrouchRetrySeconds;
+			}
+			return;
+		}
+	}
+}
+
+void UHMTestRunnerSubsystem::BeginFinishing()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	AddEvent(StepEvent, FinishingLabel);
+	if (!PreviousMove.IsNearlyZero())
+	{
+		AddEvent(HumanMotion::Events::InputRelease, FinishingLabel);
+	}
+	PreviousMove = FVector2D::ZeroVector;
+
+	PendingTaps.Reset();
+	const TArray<TObjectPtr<const UInputAction>> Held = HeldActions;
+	for (const TObjectPtr<const UInputAction>& Action : Held)
+	{
+		// Strafe é a condição do teste, não uma entrada do passo: mudá-lo giraria o corpo durante a medição da parada.
+		if (Action.Get() != InputProfile->Strafe.Action.Get())
+		{
+			Release(Action);
+		}
+	}
+	bSprinting = false;
+
+	Phase = EPhase::Finishing;
+	PhaseTime = 0.0;
+	StoppedTime = 0.0;
+}
+
+void UHMTestRunnerSubsystem::TickFinishing(const float DeltaTime)
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	PhaseTime += DeltaTime;
+	ApplyControlRotation();
+
+	double Speed = Pawn->GetVelocity().Size();
+	if (Telemetry && Telemetry->IsRecording() && Telemetry->HasSample())
+	{
+		// Nem todo sistema de movimento preenche a velocidade do ator; a telemetria a obtém também do deslocamento.
+		Speed = FMath::Max(Speed, Telemetry->GetLatestSample().HorizontalSpeed);
+	}
+	StoppedTime = Speed < StopSpeed ? StoppedTime + DeltaTime : 0.0;
+	if (StoppedTime >= StopHoldSeconds || PhaseTime >= MaxStopSeconds)
+	{
+		Finish();
+	}
+}
+
+void UHMTestRunnerSubsystem::Finish()
+{
+	if (!Telemetry || ActiveOptions.TelemetryLevel == EHMTelemetryLevel::Off)
+	{
+		Conclude(EHMExecutionStatus::Executed, TEXT("Telemetria desligada: a entrada foi aplicada, mas nada foi medido."));
+		return;
+	}
+	if (!Telemetry->IsRecording())
+	{
+		Conclude(EHMExecutionStatus::InfrastructureFailure, TEXT("A sessão de telemetria foi encerrada por outro sistema durante o teste."));
+		return;
+	}
+
+	if (HandleHitch())
+	{
+		return;
+	}
+
+	Result.Summary = Telemetry->EndSession(true);
+	const TConstArrayView<FHMFrameSample> Samples = Telemetry->GetSamples();
+	const TConstArrayView<FHMTelemetryEvent> Events = Telemetry->GetEvents();
+	CollectAnomalies(Samples, Events);
+	if (!Samples.ContainsByPredicate([](const FHMFrameSample& Sample) { return Sample.bValid; }))
+	{
+		Conclude(EHMExecutionStatus::InfrastructureFailure, FString::Printf(TEXT("Nenhuma amostra válida em %d frames."), Result.Summary.NumFrames));
+		return;
+	}
+
+	const FHMTestObservation Observation{ Result.Summary, Samples, Events, *InputProfile };
+	TArray<FString> FunctionalFailures;
+	TArray<FString> QualityFailures;
+	TArray<FString> Skipped;
+	FString CollectionFailure;
+	bool bFunctionalUndecided = false;
+	bool bOnlyKnownLimits = true;
+	TArray<FString> Known;
+	const UHMTestSettings* Settings = GetDefault<UHMTestSettings>();
+	const FHMOriginalReference* Reference = Settings->OriginalReferences.FindByPredicate([this](const FHMOriginalReference& Entry) { return Entry.Test == Definition->Id; });
+	for (const FHMTestDefinition::FCheck& Check : Definition->Checks)
+	{
+		const FHMCheckResult& Outcome = Result.Checks.Add_GetRef(Check(Observation));
+		if (Outcome.bSkipped)
+		{
+			Skipped.Add(Outcome.Name);
+			bFunctionalUndecided |= Outcome.bFunctional;
+		}
+		else if (!Outcome.bPassed && Outcome.bCollectionFailure)
+		{
+			CollectionFailure = Outcome.Observed;
+		}
+		else if (!Outcome.bPassed)
+		{
+			(Outcome.bFunctional ? FunctionalFailures : QualityFailures).Add(Outcome.Name);
+			if (!Outcome.bFunctional)
+			{
+				const TOptional<double> Original = Reference ? Reference->Find(Outcome.Metric) : TOptional<double>();
+				bOnlyKnownLimits &= Original.IsSet() && Outcome.Value <= Original.GetValue() * (1.0 + Settings->OriginalTolerance);
+				if (Original.IsSet())
+				{
+					Known.Add(FString::Printf(TEXT("%s: %.1f no personagem original"), *Outcome.Name, Original.GetValue()));
+				}
+			}
+		}
+	}
+	if (!CollectionFailure.IsEmpty())
+	{
+		Conclude(EHMExecutionStatus::InfrastructureFailure, FString::Printf(TEXT("Coleta inválida: %s"), *CollectionFailure));
+		return;
+	}
+
+	Result.KnownLimitation = FString::Join(Known, TEXT("; "));
+
+	TArray<FString> Messages;
+	if (Skipped.Num() == Result.Checks.Num())
+	{
+		Result.Quality = EHMQualityStatus::NotEvaluated;
+		Messages.Add(TEXT("Nenhuma verificação pôde ser decidida"));
+	}
+	else if (!FunctionalFailures.IsEmpty())
+	{
+		Result.Quality = EHMQualityStatus::FunctionalFailure;
+	}
+	else if (bFunctionalUndecided)
+	{
+		// Sem saber se funcionou não há o que aprovar. O que faltou vai em "Sem dado para decidir".
+		Result.Quality = EHMQualityStatus::NotEvaluated;
+	}
+	else if (!QualityFailures.IsEmpty())
+	{
+		Result.Quality = bOnlyKnownLimits ? EHMQualityStatus::KnownLimitation : EHMQualityStatus::QualityConcern;
+	}
+	else
+	{
+		Result.Quality = EHMQualityStatus::Approved;
+	}
+	if (!FunctionalFailures.IsEmpty())
+	{
+		Messages.Add(FString::Printf(TEXT("Falha funcional: %s"), *FString::Join(FunctionalFailures, TEXT(", "))));
+	}
+	if (!QualityFailures.IsEmpty())
+	{
+		Messages.Add(FString::Printf(TEXT("Limite de qualidade excedido: %s"), *FString::Join(QualityFailures, TEXT(", "))));
+	}
+	if (!Skipped.IsEmpty())
+	{
+		Messages.Add(FString::Printf(TEXT("Sem dado para decidir: %s"), *FString::Join(Skipped, TEXT(", "))));
+	}
+	Conclude(EHMExecutionStatus::Executed, FString::Join(Messages, TEXT(". ")));
+}
+
+bool UHMTestRunnerSubsystem::HandleHitch()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const TConstArrayView<FHMFrameSample> Samples = Telemetry->GetSamples();
+	const FHMFrameSample* Hitch = Samples.IsEmpty() ? nullptr : Samples.FindByPredicate([&Samples](const FHMFrameSample& Sample)
+	{
+		return Sample.RealDeltaTime > HitchSeconds && Sample.Time > Samples[0].Time + HitchWarmupSeconds;
+	});
+	if (!Hitch)
+	{
+		return false;
+	}
+
+	const FString Reason = FString::Printf(TEXT("quadro de %.0f ms em %.2f s"), Hitch->RealDeltaTime * 1000.0, Hitch->Time);
+	Telemetry->AddMetadata(TEXT("discardedAttempt"), Reason);
+	const FHMSessionSummary Discarded = Telemetry->EndSession(true);
+	Result.DiscardedAttempts.Add(FString::Printf(TEXT("%s (sessão %s)"), *Reason, *Discarded.SessionId));
+
+	const int32 NumAttempts = Result.DiscardedAttempts.Num();
+	if (NumAttempts >= MaxAttempts)
+	{
+		Conclude(EHMExecutionStatus::InfrastructureFailure,
+			FString::Printf(TEXT("A máquina engasgou em todas as %d tentativas; a última teve um %s."), NumAttempts, *Reason));
+		return true;
+	}
+	UE_LOG(LogHumanMotionTest, Display, TEXT("%s: tentativa %d descartada por engasgo da máquina (%s). Repetindo."),
+		*Result.Id.ToString(), NumAttempts, *Reason);
+	ReleaseRun();
+	BeginPreparing();
+	return true;
+}
+
+void UHMTestRunnerSubsystem::CollectAnomalies(const TConstArrayView<FHMFrameSample> Samples, const TConstArrayView<FHMTelemetryEvent> Events)
+{
+	const FHMSessionSummary& Summary = Result.Summary;
+	TArray<FString>& Anomalies = Result.Anomalies;
+	if (Summary.NumInvalidFrames > 0)
+	{
+		Anomalies.Add(FString::Printf(TEXT("%d de %d frames inválidos."), Summary.NumInvalidFrames, Summary.NumFrames));
+	}
+	if (Samples.Num() < Summary.NumFrames)
+	{
+		Anomalies.Add(FString::Printf(TEXT("Só %d de %d frames foram guardados: as verificações não viram o restante."), Samples.Num(), Summary.NumFrames));
+	}
+	if (Summary.FootLeft.NumDiscontinuities > 0 || Summary.FootRight.NumDiscontinuities > 0)
+	{
+		Anomalies.Add(FString::Printf(TEXT("Descontinuidades nos pés: %d à esquerda, %d à direita."),
+			Summary.FootLeft.NumDiscontinuities, Summary.FootRight.NumDiscontinuities));
+	}
+	if (!Summary.Montages.IsEmpty() && !EnumHasAnyFlags(Definition->Requires, EHMTestCapability::Traverse))
+	{
+		const FString Names = FString::JoinBy(Summary.Montages, TEXT(", "), [](const FName Montage) { return Montage.ToString(); });
+		Anomalies.Add(FString::Printf(TEXT("Montagem inesperada: %s."), *Names));
+	}
+
+	int32 NumHitches = 0;
+	double WorstSeconds = 0.0;
+	for (const FHMFrameSample& Sample : Samples)
+	{
+		if (Sample.RealDeltaTime > HumanMotion::TestRunnerPrivate::HitchSeconds)
+		{
+			++NumHitches;
+			WorstSeconds = FMath::Max(WorstSeconds, Sample.RealDeltaTime);
+		}
+	}
+	if (NumHitches > 0)
+	{
+		Anomalies.Add(FString::Printf(TEXT("%d frames acima de 100 ms (pior: %.0f ms)."), NumHitches, WorstSeconds * 1000.0));
+	}
+
+	for (const FHMTelemetryEvent& Event : Events)
+	{
+		if (Event.Name == HumanMotion::Events::Anomaly)
+		{
+			Anomalies.Add(FString::Printf(TEXT("%s (em %.2f s)"), *Event.Detail, Event.Time));
+		}
+	}
+}
+
+void UHMTestRunnerSubsystem::Fail(const EHMExecutionStatus Status, const FString& Message)
+{
+	if (bBenchmarkRequested)
+	{
+		AbortBenchmark(Status, Message);
+	}
+	else
+	{
+		Conclude(Status, Message);
+	}
+}
+
+void UHMTestRunnerSubsystem::Conclude(const EHMExecutionStatus Status, const FString& Message)
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	Result.Execution = Status;
+	Result.Message = Message;
+	ReleaseRun();
+	SetHUDTestName(FText::GetEmpty());
+	WriteResult();
+
+	int32 NumPassed = 0;
+	int32 NumSkipped = 0;
+	for (const FHMCheckResult& Check : Result.Checks)
+	{
+		NumSkipped += Check.bSkipped ? 1 : 0;
+		NumPassed += !Check.bSkipped && Check.bPassed ? 1 : 0;
+	}
+	UE_LOG(LogHumanMotionTest, Display, TEXT("%s [%s #%d]: %s, %s; %d de %d verificações aprovadas, %d sem dado, %d anomalias. %s"),
+		*Result.Id.ToString(), *ActiveOptions.Configuration.ToString(), ActiveOptions.RunIndex, *NameOf(Result.Execution), *NameOf(Result.Quality),
+		NumPassed, Result.Checks.Num(), NumSkipped, Result.Anomalies.Num(), *Result.Message);
+
+	Definition = nullptr;
+	Phase = EPhase::Idle;
+	// Por último e com uma cópia: quem escuta pode iniciar o próximo teste daqui mesmo.
+	const FHMTestResult Finished = Result;
+	OnTestFinished.Broadcast(Finished);
+}
+
+void UHMTestRunnerSubsystem::ReleaseRun()
+{
+	ReleaseInput();
+	if (Telemetry)
+	{
+		if (Telemetry->IsRecording())
+		{
+			// Uma sessão interrompida não descreve o teste: exportá-la produziria uma medição enganosa.
+			Telemetry->ResetSession();
+		}
+		Telemetry->SetTelemetryLevel(EHMTelemetryLevel::Off);
+	}
+	RestoreEnvironment();
+	if (TearDownHandle.IsValid())
+	{
+		FWorldDelegates::OnWorldBeginTearDown.Remove(TearDownHandle);
+		TearDownHandle.Reset();
+	}
+}
+
+void UHMTestRunnerSubsystem::WriteResult()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetNumberField(TEXT("schemaVersion"), 1);
+	Root->SetStringField(TEXT("id"), Result.Id.ToString());
+	Root->SetStringField(TEXT("title"), Definition->Title);
+	Root->SetStringField(TEXT("description"), Definition->Description);
+	Root->SetStringField(TEXT("initialConditions"), Definition->InitialConditions);
+	Root->SetStringField(TEXT("startMarker"), Definition->StartMarker.ToString());
+
+	TArray<TSharedPtr<FJsonValue>> Inputs;
+	for (const FHMTestStep& Step : Definition->Steps)
+	{
+		const TSharedRef<FJsonObject> Input = MakeShared<FJsonObject>();
+		Input->SetStringField(TEXT("label"), Step.Label.ToString());
+		Input->SetNumberField(TEXT("duration"), Step.Duration);
+		Input->SetNumberField(TEXT("moveX"), Step.Move.X);
+		Input->SetNumberField(TEXT("moveY"), Step.Move.Y);
+		Input->SetNumberField(TEXT("controlYawRate"), Step.ControlYawRate);
+		Input->SetBoolField(TEXT("walk"), Step.bWalk);
+		Input->SetBoolField(TEXT("sprint"), Step.bSprint);
+		Input->SetBoolField(TEXT("crouch"), Step.bCrouch);
+		Input->SetBoolField(TEXT("jump"), Step.bJump);
+		Input->SetBoolField(TEXT("traverse"), Step.bTraverse);
+		Inputs.Add(MakeShared<FJsonValueObject>(Input));
+	}
+	Root->SetArrayField(TEXT("inputs"), MoveTemp(Inputs));
+	Root->SetNumberField(TEXT("duration"), Definition->GetDuration());
+	Root->SetStringField(TEXT("expected"), Definition->Expected);
+
+	Root->SetStringField(TEXT("configuration"), ActiveOptions.Configuration.ToString());
+	Root->SetNumberField(TEXT("runIndex"), ActiveOptions.RunIndex);
+	Root->SetField(TEXT("pawnClass"), TextOrNull(CurrentPawnClass ? CurrentPawnClass->GetPathName() : FString()));
+	Root->SetStringField(TEXT("telemetryLevel"), NameOf(ActiveOptions.TelemetryLevel));
+	Root->SetNumberField(TEXT("maxFps"), ActiveOptions.MaxFPS);
+	Root->SetBoolField(TEXT("strafe"), Definition->bStrafe);
+
+	Root->SetStringField(TEXT("execution"), NameOf(Result.Execution));
+	Root->SetStringField(TEXT("quality"), NameOf(Result.Quality));
+	Root->SetStringField(TEXT("message"), Result.Message);
+	Root->SetStringField(TEXT("knownLimitation"), Result.KnownLimitation);
+
+	TArray<TSharedPtr<FJsonValue>> Checks;
+	for (const FHMCheckResult& Check : Result.Checks)
+	{
+		const TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
+		Item->SetStringField(TEXT("name"), Check.Name);
+		Item->SetBoolField(TEXT("functional"), Check.bFunctional);
+		Item->SetBoolField(TEXT("passed"), Check.bPassed);
+		Item->SetBoolField(TEXT("skipped"), Check.bSkipped);
+		Item->SetStringField(TEXT("expected"), Check.Expected);
+		Item->SetStringField(TEXT("observed"), Check.Observed);
+		if (!Check.Metric.IsNone() && !Check.bSkipped)
+		{
+			Item->SetStringField(TEXT("metric"), Check.Metric.ToString());
+			Item->SetNumberField(TEXT("value"), Check.Value);
+		}
+		Checks.Add(MakeShared<FJsonValueObject>(Item));
+	}
+	Root->SetArrayField(TEXT("checks"), MoveTemp(Checks));
+	Root->SetArrayField(TEXT("anomalies"), ToJsonArray(Result.Anomalies));
+	Root->SetArrayField(TEXT("discardedAttempts"), ToJsonArray(Result.DiscardedAttempts));
+
+	if (Result.Summary.SessionId.IsEmpty())
+	{
+		Root->SetField(TEXT("summary"), MakeShared<FJsonValueNull>());
+	}
+	else
+	{
+		Root->SetObjectField(TEXT("summary"), HumanMotion::Json::ToJson(Result.Summary));
+	}
+	const TSharedRef<FJsonObject> Evidence = MakeShared<FJsonObject>();
+	Evidence->SetField(TEXT("sessionDirectory"), TextOrNull(Result.Summary.OutputDirectory));
+	Root->SetObjectField(TEXT("evidence"), Evidence);
+
+	const FString Configuration = FPaths::MakeValidFileName(ActiveOptions.Configuration.ToString(), TEXT('_'));
+	const FString FilePath = FHMTelemetryExporter::GetOutputDirectory(*ActiveOptions.OutputSubfolder) / Configuration
+		/ FString::Printf(TEXT("%s_run%d.json"), *Result.Id.ToString(), ActiveOptions.RunIndex);
+	if (HumanMotion::Json::SaveAtomically(HumanMotion::Json::ToString(Root), FilePath))
+	{
+		Result.ResultFile = FilePath;
+	}
+	else
+	{
+		UE_LOG(LogHumanMotionTest, Error, TEXT("O resultado de %s não pôde ser gravado em %s."), *Result.Id.ToString(), *FilePath);
+	}
+}
+
+void UHMTestRunnerSubsystem::AddEvent(const FName EventName, const FString& Detail) const
+{
+	if (Telemetry && Telemetry->IsRecording())
+	{
+		Telemetry->AddEvent(EventName, Detail);
+	}
+}
+
+void UHMTestRunnerSubsystem::SetHUDTestName(const FText& Name) const
+{
+	const AHMLabDirector* Director = AHMLabDirector::Get(this);
+	if (UHMDebugHUDWidget* HUD = Director ? Director->GetHUD() : nullptr)
+	{
+		HUD->TestName = Name;
+	}
+}
+
+// --- Entrada ---
+
+UEnhancedInputLocalPlayerSubsystem* UHMTestRunnerSubsystem::GetInputSubsystem() const
+{
+	const APlayerController* Player = Controller.Get();
+	return Player ? ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(Player->GetLocalPlayer()) : nullptr;
+}
+
+void UHMTestRunnerSubsystem::Hold(const UInputAction* Action, const FInputActionValue& Value)
+{
+	UEnhancedInputLocalPlayerSubsystem* Input = GetInputSubsystem();
+	if (Action && Input)
+	{
+		Input->UpdateValueOfContinuousInputInjectionForAction(Action, Value);
+		HeldActions.AddUnique(Action);
+	}
+}
+
+void UHMTestRunnerSubsystem::Release(const UInputAction* Action)
+{
+	if (!Action || HeldActions.Remove(Action) == 0)
+	{
+		return;
+	}
+	if (UEnhancedInputLocalPlayerSubsystem* Input = GetInputSubsystem())
+	{
+		Input->StopContinuousInputInjectionForAction(Action);
+	}
+	LastPressTick.Add(Action, TickIndex);
+}
+
+void UHMTestRunnerSubsystem::Tap(const UInputAction* Action)
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	UEnhancedInputLocalPlayerSubsystem* Input = GetInputSubsystem();
+	if (!Action || !Input)
+	{
+		return;
+	}
+	if (HeldActions.Contains(Action))
+	{
+		// Já pressionada: um toque não produziria nova pressão.
+		Result.Anomalies.Add(FString::Printf(TEXT("Toque em %s ignorado: a ação já estava pressionada."), *Action->GetName()));
+		return;
+	}
+	const uint64* LastPress = LastPressTick.Find(Action);
+	if (LastPress && TickIndex < *LastPress + MinTicksBetweenPresses)
+	{
+		PendingTaps.AddUnique(Action);
+		return;
+	}
+	Input->InjectInputForAction(Action, FInputActionValue(true), {}, {});
+	LastPressTick.Add(Action, TickIndex);
+}
+
+void UHMTestRunnerSubsystem::FlushTaps()
+{
+	if (PendingTaps.IsEmpty())
+	{
+		return;
+	}
+	const TArray<TWeakObjectPtr<const UInputAction>> Queued = MoveTemp(PendingTaps);
+	PendingTaps.Reset();
+	for (const TWeakObjectPtr<const UInputAction>& Action : Queued)
+	{
+		Tap(Action.Get());
+	}
+}
+
+void UHMTestRunnerSubsystem::SetButton(const FHMButtonBinding& Binding, bool& bCurrent, const bool bDesired)
+{
+	if (!Binding.Action || bCurrent == bDesired)
+	{
+		return;
+	}
+	if (Binding.Behavior == EHMButtonBehavior::Toggle)
+	{
+		Tap(Binding.Action);
+	}
+	else if (bDesired)
+	{
+		Hold(Binding.Action, FInputActionValue(true));
+	}
+	else
+	{
+		Release(Binding.Action);
+	}
+	bCurrent = bDesired;
+	LastButtonTick = TickIndex;
+}
+
+void UHMTestRunnerSubsystem::ReleaseInput()
+{
+	const TArray<TObjectPtr<const UInputAction>> Held = HeldActions;
+	for (const TObjectPtr<const UInputAction>& Action : Held)
+	{
+		Release(Action);
+	}
+	HeldActions.Reset();
+	PendingTaps.Reset();
+}
+
+// --- Ambiente ---
+
+void UHMTestRunnerSubsystem::OverrideConsoleVariable(const TCHAR* Name, const FString& Value)
+{
+	IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Name);
+	if (!Variable)
+	{
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("A variável de console %s não existe; o valor %s não foi aplicado."), Name, *Value);
+		return;
+	}
+
+	FSavedConsoleVariable& Saved = SavedConsoleVariables.AddDefaulted_GetRef();
+	Saved.Name = Name;
+	Saved.Value = Variable->GetString();
+	// Uma camada temporária deixa intactas as prioridades de baixo. Acima dela só resta substituir o valor no lugar.
+	Saved.bLayered = (static_cast<uint32>(Variable->GetFlags()) & ECVF_SetByMask) < static_cast<uint32>(ECVF_SetByTemp);
+	if (Saved.bLayered)
+	{
+		Variable->Set(*Value, ECVF_SetByTemp, FName(HumanMotion::TestRunnerPrivate::ConsoleTag));
+	}
+	else
+	{
+		Variable->SetWithCurrentPriority(*Value);
+	}
+}
+
+void UHMTestRunnerSubsystem::SetFrameRateLimit(const float MaxFPS)
+{
+	OverrideConsoleVariable(TEXT("t.MaxFPS"), FString::SanitizeFloat(FMath::Max(MaxFPS, 0.0f)));
+	if (MaxFPS > 0.0f || SavedFrameRateRange.IsSet())
+	{
+		return;
+	}
+	// Com t.MaxFPS em 0 o editor ainda se limita ao topo da faixa de suavização e, na bateria, a 60 Hz.
+	SavedFrameRateRange = GEngine->SmoothedFrameRateRange;
+	GEngine->SmoothedFrameRateRange = FFloatRange::All();
+	bSavedForceDisableSmoothing = GEngine->bForceDisableFrameRateSmoothing;
+	GEngine->bForceDisableFrameRateSmoothing = true;
+	OverrideConsoleVariable(TEXT("r.DontLimitOnBattery"), TEXT("1"));
+}
+
+void UHMTestRunnerSubsystem::DisableThrottling()
+{
+	if (GEditor && !ThrottleHandle.IsValid())
+	{
+		// Sem foco, o editor cairia para 3 quadros por segundo.
+		ThrottleHandle = GEditor->ShouldDisableCPUThrottlingDelegates.Add_GetRef(
+			UEditorEngine::FShouldDisableCPUThrottling::CreateLambda([]() { return true; })).GetHandle();
+	}
+}
+
+void UHMTestRunnerSubsystem::RestoreEnvironment()
+{
+	for (int32 Index = SavedConsoleVariables.Num() - 1; Index >= 0; --Index)
+	{
+		const FSavedConsoleVariable& Saved = SavedConsoleVariables[Index];
+		IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(*Saved.Name);
+		if (!Variable)
+		{
+			continue;
+		}
+		if (Saved.bLayered)
+		{
+			Variable->Unset(ECVF_SetByTemp, FName(HumanMotion::TestRunnerPrivate::ConsoleTag));
+		}
+		else
+		{
+			Variable->SetWithCurrentPriority(*Saved.Value);
+		}
+		if (Variable->GetString() != Saved.Value)
+		{
+			// Também acontece se alguém mudou a variável pelo console durante a execução: nesse caso a escolha é dele.
+			UE_LOG(LogHumanMotionTest, Warning, TEXT("%s ficou em %s; antes da execução era %s."), *Saved.Name, *Variable->GetString(), *Saved.Value);
+		}
+	}
+	SavedConsoleVariables.Reset();
+
+	if (SavedFrameRateRange.IsSet() && GEngine)
+	{
+		GEngine->SmoothedFrameRateRange = SavedFrameRateRange.GetValue();
+		GEngine->bForceDisableFrameRateSmoothing = bSavedForceDisableSmoothing;
+	}
+	SavedFrameRateRange.Reset();
+
+	if (ThrottleHandle.IsValid() && GEditor)
+	{
+		const FDelegateHandle Handle = ThrottleHandle;
+		const int32 Index = GEditor->ShouldDisableCPUThrottlingDelegates.IndexOfByPredicate(
+			[Handle](const UEditorEngine::FShouldDisableCPUThrottling& Delegate) { return Delegate.GetHandle() == Handle; });
+		if (Index != INDEX_NONE)
+		{
+			GEditor->ShouldDisableCPUThrottlingDelegates.RemoveAtSwap(Index);
+		}
+	}
+	ThrottleHandle.Reset();
+}
+
+// --- Benchmark ---
+
+void UHMTestRunnerSubsystem::BeginBenchmark()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const int32 NumArms = ActiveBenchmark.Arms.Num();
+	BenchmarkWarnings.Reset();
+	TelemetryCosts.Reset();
+	ArmPositions.Init(INDEX_NONE, ActiveBenchmark.Blocks * NumArms);
+	AppliedArms.Init(FAppliedArm(), NumArms);
+	BlockIndex = 0;
+	OrderIndex = 0;
+	bWaitingForPawn = false;
+	bMeasuring = false;
+	bWritingBenchmark = false;
+
+	SavedHUDMode.Reset();
+	const AHMLabDirector* Director = AHMLabDirector::Get(this);
+	if (const UHMDebugHUDWidget* HUD = Director ? Director->GetHUD() : nullptr)
+	{
+		SavedHUDMode = HUD->GetMode();
+	}
+
+	EnsureTelemetryHost();
+	SetFrameRateLimit(0.0f);
+	OverrideConsoleVariable(TEXT("r.VSync"), TEXT("0"));
+	OverrideConsoleVariable(TEXT("r.VSyncEditor"), TEXT("0"));
+
+	const float TimeDilation = GetWorld()->GetWorldSettings()->GetEffectiveTimeDilation();
+	BenchmarkTimeDilation = TimeDilation;
+	if (!FMath::IsNearlyEqual(TimeDilation, 1.0f))
+	{
+		AddBenchmarkWarning(FString::Printf(TEXT("Tempo dilatado (%.2f): os resultados não valem como medida de desempenho."), TimeDilation));
+	}
+
+	Recorder = MakeShared<FHMPerformanceRecorder>();
+	// Reservado de uma vez: realocar durante a medição custaria tempo justamente nos frames medidos.
+	const int32 ExpectedFrames = ActiveBenchmark.Blocks * NumArms * (ActiveBenchmark.FramesPerArm + 2);
+	Recorder->Reserve(ExpectedFrames);
+	TelemetryCosts.Reserve(ExpectedFrames);
+	GEngine->AddPerformanceDataConsumer(Recorder);
+
+	Phase = EPhase::Benchmarking;
+	PhaseTime = 0.0;
+	ArmRandom.Initialize(ActiveBenchmark.Seed);
+	ShuffleArms();
+	ApplyArm();
+}
+
+void UHMTestRunnerSubsystem::ShuffleArms()
+{
+	const int32 NumArms = ActiveBenchmark.Arms.Num();
+	ArmOrder.SetNum(NumArms);
+	for (int32 Index = 0; Index < NumArms; ++Index)
+	{
+		ArmOrder[Index] = Index;
+	}
+	for (int32 Index = NumArms - 1; Index > 0; --Index)
+	{
+		ArmOrder.Swap(Index, ArmRandom.RandRange(0, Index));
+	}
+	for (int32 Position = 0; Position < NumArms; ++Position)
+	{
+		ArmPositions[BlockIndex * NumArms + ArmOrder[Position]] = Position;
+	}
+}
+
+void UHMTestRunnerSubsystem::ApplyArm()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const FHMBenchmarkArm& Arm = ActiveBenchmark.Arms[ArmOrder[OrderIndex]];
+	bMeasuring = false;
+	ArmFrames = 0;
+	ArmCorrections = 0;
+	// O primeiro personagem acabou de nascer parado, como os que são trocados.
+	const bool bFirstArm = BlockIndex == 0 && OrderIndex == 0;
+	ArmSettle = bFirstArm ? ActiveBenchmark.RespawnSettleSeconds : 0.0;
+
+	// Com mais de um personagem, só parte das configurações nasceria de novo: elas seriam medidas sempre no mesmo setor do
+	// círculo e com a mesma idade, e as outras não. Todas passam então pela mesma preparação.
+	const bool bMixedPawns = ActiveBenchmark.Arms.ContainsByPredicate([this](const FHMBenchmarkArm& Other)
+	{
+		return Other.PawnClass.Get() != ActiveBenchmark.Arms[0].PawnClass.Get();
+	});
+	if (Arm.PawnClass.Get() != CurrentPawnClass.Get() || (bMixedPawns && !bFirstArm))
+	{
+		FString Error;
+		if (!EnsurePawn(Arm.PawnClass, Error))
+		{
+			AbortBenchmark(EHMExecutionStatus::Blocked, FString::Printf(TEXT("Configuração %s: %s"), *Arm.Name.ToString(), *Error));
+			return;
+		}
+		ArmSettle = ActiveBenchmark.RespawnSettleSeconds;
+		bWaitingForPawn = true;
+		WaitStart = FPlatformTime::Seconds();
+		return;
+	}
+	if (GetDistanceFromStart() > MaxCircleDrift)
+	{
+		if (!PlaceAtStart())
+		{
+			AbortBenchmark(EHMExecutionStatus::Blocked, TEXT("O personagem saiu da área livre e não pôde voltar ao marcador."));
+			return;
+		}
+		ArmSettle = ActiveBenchmark.RespawnSettleSeconds;
+	}
+	ConfigureArm(Arm);
+}
+
+EHMTelemetryLevel UHMTestRunnerSubsystem::GetEffectiveLevel(const FHMBenchmarkArm& Arm) const
+{
+	const AHMLabDirector* Director = Arm.bHUD ? AHMLabDirector::Get(this) : nullptr;
+	return Director && Director->GetHUD() ? FMath::Max(Arm.TelemetryLevel, EHMTelemetryLevel::Basic) : Arm.TelemetryLevel;
+}
+
+UHMCharacterTelemetryComponent* UHMTestRunnerSubsystem::GetArmTelemetry(const FHMBenchmarkArm& Arm) const
+{
+	if (UHMCharacterTelemetryComponent* Own = PawnTelemetry.Get())
+	{
+		return Own;
+	}
+	// Com o HUD visível quem coleta é o componente do diretor; ligar também o daqui contaria a coleta duas vezes.
+	const AHMLabDirector* Director = Arm.bHUD ? AHMLabDirector::Get(this) : nullptr;
+	if (Director && Director->GetHUD() && Director->GetTelemetry())
+	{
+		return Director->GetTelemetry();
+	}
+	return Telemetry;
+}
+
+void UHMTestRunnerSubsystem::ConfigureArm(const FHMBenchmarkArm& Arm)
+{
+	const AHMLabDirector* Director = AHMLabDirector::Get(this);
+	UHMDebugHUDWidget* HUD = Director ? Director->GetHUD() : nullptr;
+	// Antes da telemetria: enquanto visível, o HUD faz o diretor religar a coleta.
+	if (HUD)
+	{
+		HUD->SetMode(Arm.bHUD ? EHMHUDMode::Full : EHMHUDMode::Hidden);
+	}
+	else if (Arm.bHUD)
+	{
+		AddBenchmarkWarning(FString::Printf(TEXT("%s: não há HUD neste mapa; a configuração foi medida sem ele."), *Arm.Name.ToString()));
+	}
+
+	if (UHMDebugDrawComponent* Draw = PawnDebugDraw.Get())
+	{
+		Draw->SetDrawEnabled(Arm.bDebugDraw);
+	}
+	else if (Arm.bDebugDraw)
+	{
+		AddBenchmarkWarning(FString::Printf(TEXT("%s: o personagem não tem componente de desenho técnico; a configuração foi medida sem ele."), *Arm.Name.ToString()));
+	}
+
+	const EHMTelemetryLevel Level = GetEffectiveLevel(Arm);
+	if (Level != Arm.TelemetryLevel)
+	{
+		AddBenchmarkWarning(FString::Printf(TEXT("%s: o HUD exige coleta; a telemetria foi medida em %s."), *Arm.Name.ToString(),
+			*HumanMotion::TestRunnerPrivate::NameOf(Level)));
+	}
+	if (Telemetry)
+	{
+		Telemetry->SetObservedActor(Pawn.Get());
+	}
+	UHMCharacterTelemetryComponent* Source = GetArmTelemetry(Arm);
+	for (UHMCharacterTelemetryComponent* Component : { Telemetry.Get(), PawnTelemetry.Get(), Director ? Director->GetTelemetry() : nullptr })
+	{
+		if (Component && Component != Source)
+		{
+			Component->SetTelemetryLevel(EHMTelemetryLevel::Off);
+		}
+	}
+	if (Source)
+	{
+		Source->SetTelemetryLevel(Level);
+	}
+
+	FAppliedArm& Applied = AppliedArms[ArmOrder[OrderIndex]];
+	Applied.Level = Source ? Level : EHMTelemetryLevel::Off;
+	Applied.bHUD = HUD && Arm.bHUD;
+	Applied.bDebugDraw = PawnDebugDraw.IsValid() && Arm.bDebugDraw;
+}
+
+bool UHMTestRunnerSubsystem::IsArmApplied(const FHMBenchmarkArm& Arm) const
+{
+	const AHMLabDirector* Director = AHMLabDirector::Get(this);
+	// Uma sequência de imagens grava em disco a cada quadro e fixa o passo de tempo; a dilatação muda a carga por quadro.
+	if ((Director && Director->IsCapturingSequence())
+		|| !FMath::IsNearlyEqual(GetWorld()->GetWorldSettings()->GetEffectiveTimeDilation(), BenchmarkTimeDilation))
+	{
+		return false;
+	}
+	const UHMCharacterTelemetryComponent* Source = GetArmTelemetry(Arm);
+	if (!Source || Source->GetTelemetryLevel() != GetEffectiveLevel(Arm))
+	{
+		return false;
+	}
+	for (const UHMCharacterTelemetryComponent* Component : { Telemetry.Get(), PawnTelemetry.Get(), Director ? Director->GetTelemetry() : nullptr })
+	{
+		if (Component && Component != Source && Component->GetTelemetryLevel() != EHMTelemetryLevel::Off)
+		{
+			return false;
+		}
+	}
+	const UHMDebugHUDWidget* HUD = Director ? Director->GetHUD() : nullptr;
+	if (HUD && (HUD->GetMode() != EHMHUDMode::Hidden) != Arm.bHUD)
+	{
+		return false;
+	}
+	const UHMDebugDrawComponent* Draw = PawnDebugDraw.Get();
+	return !Draw || Draw->IsDrawEnabled() == Arm.bDebugDraw;
+}
+
+void UHMTestRunnerSubsystem::TickBenchmark(const float DeltaTime)
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	if (bWritingBenchmark)
+	{
+		if (BenchmarkTask.IsCompleted())
+		{
+			CompleteBenchmarkWrite();
+		}
+		return;
+	}
+	if (!IsPawnCurrent())
+	{
+		AbortBenchmark(EHMExecutionStatus::InfrastructureFailure, TEXT("O personagem foi destruído ou trocado durante o benchmark."));
+		return;
+	}
+
+	const FHMBenchmarkArm& Arm = ActiveBenchmark.Arms[ArmOrder[OrderIndex]];
+	if (bWaitingForPawn)
+	{
+		FString Reason;
+		if (!IsPawnReady(Reason))
+		{
+			if (FPlatformTime::Seconds() - WaitStart > PawnReadyTimeout)
+			{
+				AbortBenchmark(EHMExecutionStatus::Blocked, FString::Printf(TEXT("Configuração %s: o personagem não ficou pronto em %.0f s: %s."),
+					*Arm.Name.ToString(), PawnReadyTimeout, *Reason));
+			}
+			return;
+		}
+		bWaitingForPawn = false;
+		ConfigureArm(Arm);
+	}
+
+	// Corrida circular: velocidade e curvatura constantes, para que a carga não dependa do instante medido.
+	ControlYaw = FRotator::NormalizeAxis(ControlYaw + CircleYawRate * DeltaTime);
+	ApplyControlRotation();
+	Hold(InputProfile->MoveAction, FInputActionValue(FVector2D(0.0, 1.0)));
+
+	const bool bApplied = IsArmApplied(Arm);
+	if (bMeasuring)
+	{
+		if (!bApplied)
+		{
+			AbortBenchmark(EHMExecutionStatus::InfrastructureFailure,
+				FString::Printf(TEXT("Telemetria, HUD, visuais, velocidade do tempo ou captura de imagens mudaram durante a medição de %s."), *Arm.Name.ToString()));
+			return;
+		}
+		RecordTelemetryCost();
+		if (Recorder->GetFrames().Num() - ArmFirstFrame >= ActiveBenchmark.FramesPerArm)
+		{
+			AdvanceArm();
+		}
+		return;
+	}
+
+	if (!bApplied)
+	{
+		if (++ArmCorrections > MaxArmCorrections)
+		{
+			AbortBenchmark(EHMExecutionStatus::Blocked,
+				FString::Printf(TEXT("A configuração %s não se mantém: outro sistema (visuais técnicos, gravação ou captura de imagens do laboratório?) interfere."), *Arm.Name.ToString()));
+			return;
+		}
+		ConfigureArm(Arm);
+		ArmFrames = 0;
+		return;
+	}
+	ArmSettle -= DeltaTime;
+	if (ArmSettle > 0.0 || ArmFrames++ < ActiveBenchmark.SettleFrames)
+	{
+		return;
+	}
+	bMeasuring = true;
+	ArmFirstFrame = Recorder->GetFrames().Num();
+	Recorder->SetLabel(ArmOrder[OrderIndex], BlockIndex);
+}
+
+void UHMTestRunnerSubsystem::RecordTelemetryCost()
+{
+	// O gravador descreve sempre o frame anterior, e a coleta deste frame só acontece depois deste tick: o último custo
+	// conhecido é o do mesmo frame que o gravador acabou de acrescentar.
+	const UHMCharacterTelemetryComponent* Source = GetArmTelemetry(ActiveBenchmark.Arms[ArmOrder[OrderIndex]]);
+	const bool bCollecting = Source && Source->GetTelemetryLevel() != EHMTelemetryLevel::Off;
+	const int32 NumFrames = Recorder->GetFrames().Num();
+	while (TelemetryCosts.Num() < NumFrames)
+	{
+		const bool bNewest = TelemetryCosts.Num() == NumFrames - 1;
+		TelemetryCosts.Add(bNewest && bCollecting ? static_cast<double>(Source->GetLastCollectionCostMs()) : -1.0);
+	}
+}
+
+void UHMTestRunnerSubsystem::AdvanceArm()
+{
+	Recorder->SetLabel(INDEX_NONE, INDEX_NONE);
+	bMeasuring = false;
+	if (++OrderIndex >= ArmOrder.Num())
+	{
+		OrderIndex = 0;
+		if (++BlockIndex >= ActiveBenchmark.Blocks)
+		{
+			FinishBenchmark();
+			return;
+		}
+		ShuffleArms();
+	}
+	ApplyArm();
+}
+
+void UHMTestRunnerSubsystem::AddBenchmarkWarning(const FString& Warning)
+{
+	// A mesma configuração se repete a cada bloco; um aviso basta.
+	if (!BenchmarkWarnings.Contains(Warning))
+	{
+		BenchmarkWarnings.Add(Warning);
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("Benchmark: %s"), *Warning);
+	}
+}
+
+FString UHMTestRunnerSubsystem::BuildBenchmarkInfo() const
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetNumberField(TEXT("schemaVersion"), 1);
+	Root->SetStringField(TEXT("name"), ActiveBenchmark.Name);
+	Root->SetNumberField(TEXT("seed"), ActiveBenchmark.Seed);
+	Root->SetNumberField(TEXT("blocks"), ActiveBenchmark.Blocks);
+	Root->SetNumberField(TEXT("framesPerArm"), ActiveBenchmark.FramesPerArm);
+	Root->SetNumberField(TEXT("settleFrames"), ActiveBenchmark.SettleFrames);
+
+	TArray<TSharedPtr<FJsonValue>> Arms;
+	for (int32 Index = 0; Index < ActiveBenchmark.Arms.Num(); ++Index)
+	{
+		const FHMBenchmarkArm& Arm = ActiveBenchmark.Arms[Index];
+		const FAppliedArm Applied = AppliedArms.IsValidIndex(Index) ? AppliedArms[Index] : FAppliedArm();
+		const TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
+		Item->SetStringField(TEXT("name"), Arm.Name.ToString());
+		Item->SetField(TEXT("pawnClass"), TextOrNull(Arm.PawnClass ? Arm.PawnClass->GetPathName() : FString()));
+		// O que foi medido, não o que foi pedido: um HUD ausente ou um nível imposto por ele mudariam o sentido do custo.
+		Item->SetStringField(TEXT("requestedTelemetryLevel"), NameOf(Arm.TelemetryLevel));
+		Item->SetStringField(TEXT("telemetryLevel"), NameOf(Applied.Level));
+		Item->SetBoolField(TEXT("debugDraw"), Applied.bDebugDraw);
+		Item->SetBoolField(TEXT("hud"), Applied.bHUD);
+		Arms.Add(MakeShared<FJsonValueObject>(Item));
+	}
+	Root->SetArrayField(TEXT("arms"), MoveTemp(Arms));
+
+	const UWorld* World = GetWorld();
+	FString Resolution;
+	if (const UGameViewportClient* Viewport = World->GetGameViewport())
+	{
+		FVector2D Size = FVector2D::ZeroVector;
+		Viewport->GetViewportSize(Size);
+		Resolution = FString::Printf(TEXT("%dx%d"), FMath::RoundToInt32(Size.X), FMath::RoundToInt32(Size.Y));
+	}
+	const TSharedRef<FJsonObject> Environment = MakeShared<FJsonObject>();
+	Environment->SetField(TEXT("cpu"), TextOrNull(FPlatformMisc::GetCPUBrand().TrimStartAndEnd()));
+	Environment->SetField(TEXT("gpu"), TextOrNull(GRHIAdapterName.TrimStartAndEnd()));
+	Environment->SetStringField(TEXT("engineVersion"), FEngineVersion::Current().ToString());
+	Environment->SetStringField(TEXT("map"), GetMapName(World));
+	Environment->SetField(TEXT("resolution"), TextOrNull(Resolution));
+	Environment->SetStringField(TEXT("buildConfiguration"), LexToString(FApp::GetBuildConfiguration()));
+
+	const TSharedRef<FJsonObject> Variables = MakeShared<FJsonObject>();
+	for (const TCHAR* Name : { TEXT("t.MaxFPS"), TEXT("r.VSync"), TEXT("r.VSyncEditor"), TEXT("r.ScreenPercentage"),
+		TEXT("sg.ResolutionQuality"), TEXT("sg.ViewDistanceQuality"), TEXT("sg.AntiAliasingQuality"), TEXT("sg.ShadowQuality"),
+		TEXT("sg.GlobalIlluminationQuality"), TEXT("sg.ReflectionQuality"), TEXT("sg.PostProcessQuality"), TEXT("sg.TextureQuality"),
+		TEXT("sg.EffectsQuality"), TEXT("sg.FoliageQuality"), TEXT("sg.ShadingQuality") })
+	{
+		const IConsoleVariable* Variable = IConsoleManager::Get().FindConsoleVariable(Name);
+		Variables->SetField(Name, TextOrNull(Variable ? Variable->GetString() : FString()));
+	}
+	Environment->SetObjectField(TEXT("consoleVariables"), Variables);
+	Root->SetObjectField(TEXT("environment"), Environment);
+	Root->SetArrayField(TEXT("warnings"), ToJsonArray(BenchmarkWarnings));
+	return HumanMotion::Json::ToString(Root);
+}
+
+void UHMTestRunnerSubsystem::FinishBenchmark()
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	// Antes de EndBenchmark: o ambiente que interessa é o da medição, não o restaurado.
+	FString Info = BuildBenchmarkInfo();
+	FBenchmarkRows Rows;
+	for (const FHMBenchmarkArm& Arm : ActiveBenchmark.Arms)
+	{
+		FString Name = Arm.Name.ToString();
+		for (const TCHAR* Reserved : { TEXT(","), TEXT("\""), TEXT("\n"), TEXT("\r") })
+		{
+			Name.ReplaceInline(Reserved, TEXT("_"));
+		}
+		Rows.ArmNames.Add(MoveTemp(Name));
+	}
+	Rows.ArmPositions = ArmPositions;
+	Rows.Frames = Recorder->GetFrames();
+	Rows.TelemetryCosts = MoveTemp(TelemetryCosts);
+
+	FString FileName = FPaths::MakeValidFileName(ActiveBenchmark.Name, TEXT('_'));
+	if (FileName.IsEmpty())
+	{
+		FileName = TEXT("benchmark");
+	}
+	const FString BasePath = FHMTelemetryExporter::GetOutputDirectory(TEXT("Benchmarks"))
+		/ FString::Printf(TEXT("%s_%s"), *FileName, *FDateTime::Now().ToString(TEXT("%Y%m%d-%H%M%S")));
+	PendingBenchmarkFile = BasePath + TEXT(".csv");
+
+	EndBenchmark();
+	bWritingBenchmark = true;
+	BenchmarkTask = UE::Tasks::Launch(UE_SOURCE_LOCATION,
+		[Rows = MoveTemp(Rows), Info = MoveTemp(Info), BasePath]()
+		{
+			// O sidecar primeiro: um CSV no disco implica que a sua descrição também está lá.
+			return HumanMotion::Json::SaveAtomically(Info, BasePath + TEXT(".json"))
+				&& HumanMotion::Json::SaveAtomically(BuildBenchmarkCsv(Rows), BasePath + TEXT(".csv"));
+		},
+		UE::Tasks::ETaskPriority::BackgroundNormal);
+}
+
+void UHMTestRunnerSubsystem::CompleteBenchmarkWrite()
+{
+	const bool bSaved = BenchmarkTask.GetResult();
+	BenchmarkTask = UE::Tasks::TTask<bool>();
+	bWritingBenchmark = false;
+	bBenchmarkRequested = false;
+	Phase = EPhase::Idle;
+	if (bSaved)
+	{
+		BenchmarkFile = PendingBenchmarkFile;
+		Result.Execution = EHMExecutionStatus::Executed;
+		Result.Message = FString::Printf(TEXT("%d configurações em %d blocos, %d avisos."), ActiveBenchmark.Arms.Num(), ActiveBenchmark.Blocks, BenchmarkWarnings.Num());
+		UE_LOG(LogHumanMotionTest, Display, TEXT("Benchmark %s gravado em %s. %s"), *ActiveBenchmark.Name, *BenchmarkFile, *Result.Message);
+	}
+	else
+	{
+		Result.Execution = EHMExecutionStatus::InfrastructureFailure;
+		Result.Message = FString::Printf(TEXT("Os resultados não puderam ser gravados em %s."), *PendingBenchmarkFile);
+		UE_LOG(LogHumanMotionTest, Error, TEXT("Benchmark %s: %s"), *ActiveBenchmark.Name, *Result.Message);
+	}
+}
+
+void UHMTestRunnerSubsystem::AbortBenchmark(const EHMExecutionStatus Status, const FString& Message)
+{
+	if (bWritingBenchmark)
+	{
+		// A medição já terminou; só falta o disco.
+		BenchmarkTask.Wait();
+		CompleteBenchmarkWrite();
+		return;
+	}
+	EndBenchmark();
+	TelemetryCosts.Reset();
+	bBenchmarkRequested = false;
+	Phase = EPhase::Idle;
+	Result.Execution = Status;
+	Result.Message = Message;
+	UE_LOG(LogHumanMotionTest, Warning, TEXT("Benchmark %s descartado (%s): %s"), *ActiveBenchmark.Name,
+		*HumanMotion::TestRunnerPrivate::NameOf(Status), *Message);
+}
+
+void UHMTestRunnerSubsystem::EndBenchmark()
+{
+	bMeasuring = false;
+	bWaitingForPawn = false;
+	if (Recorder)
+	{
+		if (GEngine)
+		{
+			GEngine->RemovePerformanceDataConsumer(Recorder);
+		}
+		Recorder.Reset();
+
+		// Só há o que restaurar se BeginBenchmark chegou a configurar algo. Componentes que já receberam EndPlay não podem
+		// religar os seus delegates.
+		UHMCharacterTelemetryComponent* Own = PawnTelemetry.Get();
+		if (Own && Own->HasBegunPlay())
+		{
+			Own->SetTelemetryLevel(PawnTelemetryLevel);
+		}
+		// O componente do próprio diretor também foi configurado por ConfigureArm; se o HUD voltar visível, ele o religa.
+		const AHMLabDirector* LabDirector = AHMLabDirector::Get(this);
+		UHMCharacterTelemetryComponent* Shared = LabDirector ? LabDirector->GetTelemetry() : nullptr;
+		if (Shared && Shared->GetOwner() == LabDirector && Shared->HasBegunPlay() && !Shared->IsRecording())
+		{
+			Shared->SetTelemetryLevel(EHMTelemetryLevel::Off);
+		}
+		UHMDebugDrawComponent* Draw = PawnDebugDraw.Get();
+		if (Draw && Draw->HasBegunPlay())
+		{
+			Draw->SetDrawEnabled(bPawnDebugDraw);
+		}
+		const AHMLabDirector* Director = SavedHUDMode.IsSet() ? AHMLabDirector::Get(this) : nullptr;
+		if (UHMDebugHUDWidget* HUD = Director ? Director->GetHUD() : nullptr)
+		{
+			HUD->SetMode(SavedHUDMode.GetValue());
+		}
+	}
+	SavedHUDMode.Reset();
+
+	// Sem isto o próximo teste, que usa "o personagem atual", mediria o da configuração sorteada por último.
+	const UWorld* World = GetWorld();
+	if (World && !World->bIsTearingDown && InitialPawnClass && CurrentPawnClass && InitialPawnClass.Get() != CurrentPawnClass.Get())
+	{
+		FString Error;
+		if (!EnsurePawn(InitialPawnClass, Error))
+		{
+			UE_LOG(LogHumanMotionTest, Warning, TEXT("O personagem inicial não foi restaurado: %s"), *Error);
+		}
+	}
+	InitialPawnClass = nullptr;
+	ReleaseRun();
+}
