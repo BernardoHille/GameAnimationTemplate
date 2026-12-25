@@ -65,7 +65,10 @@ if (-not $process.HasExited) {
     exit 0
 }
 
+$process.WaitForExit()
 $ended = $process.ExitTime
+# Logo após o encerramento, o Windows pode ainda informar a data zero; com ela, a busca abaixo traria eventos de meses atrás.
+if ($ended -lt $started) { $ended = Get-Date }
 # O Defender registra a remediação até alguns segundos depois de encerrar o processo.
 Start-Sleep -Seconds 8
 $from = $ended.AddSeconds(-30)
