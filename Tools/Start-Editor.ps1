@@ -40,19 +40,19 @@ if (-not $Map) {
 }
 
 $editor = Join-Path ($EngineRoot -replace '/', '\') 'Engine\Binaries\Win64\UnrealEditor.exe'
-$commandLine = "`"$editor`" `"$($project.FullName)`" $Map -ModelContextProtocolStartServer -nosplash"
-# Win32_Process.Create desvincula o editor deste console: ele continua aberto quando o console termina.
-$created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = $projectRoot }
-if ($created.ReturnValue -ne 0) { throw "Falha ao iniciar o editor (código $($created.ReturnValue))." }
+# Janela própria, sem console: continua aberta quando este console termina. Não usar Win32_Process.Create: um programa iniciado por
+# WMI que regrava muitos arquivos pode parecer ataque remoto, e o Microsoft Defender encerrou duas vezes um editor aberto assim.
+$arguments = @("`"$($project.FullName)`"", $Map, '-ModelContextProtocolStartServer', '-nosplash') | Where-Object { $_ }
+$created = Start-Process -FilePath $editor -ArgumentList $arguments -WorkingDirectory $projectRoot -PassThru
 
 $watch = [Diagnostics.Stopwatch]::StartNew()
 while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
     if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
-        Write-Output "Editor PID $($created.ProcessId); MCP respondendo na porta $Port após $([int]$watch.Elapsed.TotalSeconds) s."
+        Write-Output "Editor PID $($created.Id); MCP respondendo na porta $Port após $([int]$watch.Elapsed.TotalSeconds) s."
         exit 0
     }
-    if (-not (Get-Process -Id $created.ProcessId -ErrorAction SilentlyContinue)) { throw 'O editor encerrou antes de abrir o MCP. Veja Saved/Logs.' }
+    if (-not (Get-Process -Id $created.Id -ErrorAction SilentlyContinue)) { throw 'O editor encerrou antes de abrir o MCP. Veja Saved/Logs.' }
     Start-Sleep -Seconds 2
 }
-Write-Output "Editor PID $($created.ProcessId) aberto, mas o MCP não respondeu em $TimeoutSeconds s."
+Write-Output "Editor PID $($created.Id) aberto, mas o MCP não respondeu em $TimeoutSeconds s."
 exit 3
