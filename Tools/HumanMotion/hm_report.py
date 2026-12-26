@@ -5,12 +5,15 @@ Uso:
   python hm_report.py session <pasta da sessão> [--out pasta]
   python hm_report.py suite <Reports/Configuração> [--out pasta]
   python hm_report.py compare <pasta A> <pasta B> [<pasta C> ...] [--out pasta]
+  python hm_report.py phase2 [<Reports/pasta com uma subpasta por configuração>] [--reference A_Original] [--configurations C_Realistic ...]
+         [--tests HM_010 ...] [--runs 3] [--out pasta]
   python hm_report.py benchmark <arquivo.csv> [--out pasta]
   python hm_report.py limits <Reports/Configuração do personagem original> [--out pasta]
   python hm_report.py index
 
 Caminhos podem ser relativos à pasta atual ou à raiz de dados (--root, padrão <projeto>/Saved/HumanMotion).
 Sem --out, os relatórios vão para <raiz>/Reports. Código de saída: 0 = ok, 1 = entrada ausente ou inválida.
+phase2 lê também os quadros de cada sessão e grava, além do relatório, um JSON com as medidas de cada execução.
 Requer apenas Python 3.9 ou mais novo.
 """
 
@@ -42,7 +45,7 @@ NA = "indisponível"
 MEASURED = "medida"
 DERIVED = "derivada"
 
-EXPECTED_TEST_IDS = ["HM_%03d" % index for index in range(1, 31)]
+EXPECTED_TEST_IDS = ["HM_%03d" % index for index in range(1, 51)]
 MIN_RUNS = 3
 POINT_LIMIT = 2000
 
@@ -990,7 +993,7 @@ class Session:
 			for index, value in enumerate(values)]
 
 
-def load_session(directory: Path) -> Session:
+def load_session(directory: Path, wanted: Iterable[str] = FRAME_COLUMNS) -> Session:
 	if not directory.is_dir():
 		raise InputError("pasta de sessão não encontrada: %s" % directory)
 	frames_path, json_path = directory / "frames.csv", directory / "session.json"
@@ -1007,7 +1010,7 @@ def load_session(directory: Path) -> Session:
 	columns: Dict[str, List[Number]] = {}
 	sources: Dict[str, List[str]] = {}
 	if frames_path.is_file():
-		raw = read_csv(frames_path, FRAME_COLUMNS)
+		raw = read_csv(frames_path, wanted)
 		if "time_s" not in raw:
 			raise InputError("frames.csv sem a coluna time_s: %s" % frames_path)
 		clock = [parse_number(value) for value in raw["time_s"]]
@@ -1402,7 +1405,8 @@ def mixed_conditions(suite: Suite) -> List[str]:
 		return len({json.dumps(pick(run, key), sort_keys=True) for run in runs if pick(run, "execution") == "Executed"}) > 1
 
 	shared = (("configuration", "configuração"), ("pawnClass", "personagem"), ("telemetryLevel", "telemetria"), ("maxFps", "teto de quadros por segundo"),
-		("build", "compilação dos módulos"))
+		("build", "compilação dos módulos"), ("locomotionProfile", "perfil de locomoção"), ("featureMask", "funcionalidades de locomoção"),
+		("locomotionDigest", "valores do perfil de locomoção"))
 	own = (("inputs", "entradas"), ("strafe", "orientação pela câmera"), ("startMarker", "ponto de partida"))
 	return ["%s varia entre as execuções desta pasta" % label for key, label in shared if differ(suite.runs, key)] + [
 		"%s: %s varia entre as execuções" % (group.id, label) for group in suite.groups.values() for key, label in own if differ(group.runs, key)]
@@ -1614,8 +1618,9 @@ def check_row(name: str, results: Sequence[Dict[str, Any]]) -> List[CellLike]:
 
 WITHIN = "dentro da variação entre execuções"
 ABOVE = "diferença acima da variação"
-TOO_FEW = "menos de 3 execuções, sem conclusão"
+TOO_FEW = "menos de %d execuções, sem conclusão" % MIN_RUNS
 NOT_COMPARABLE = "condições diferentes, sem conclusão"
+MISSING_RUNS = "faltam execuções, sem conclusão"
 # Dependem de como o contato e o piso sob o pé foram obtidos. A métrica da auditoria usa só a curva e o osso, por isso fica de fora.
 CONTACT_METRICS = ("slide_", "stance_path", "above_", "penetration", "floating")
 
@@ -1632,13 +1637,13 @@ class Comparison:
 	effect: str = ""
 
 
-def compare_values(reference: Sequence[float], other: Sequence[float], better: str) -> Comparison:
+def compare_values(reference: Sequence[float], other: Sequence[float], better: str, needed: int = MIN_RUNS) -> Comparison:
 	middle = [statistics.median(values) if values else None for values in (reference, other)]
 	if middle[0] is None or middle[1] is None:
 		return Comparison(middle[0], middle[1], None, None, NA)
 	difference = middle[1] - middle[0]
-	if min(len(reference), len(other)) < MIN_RUNS:
-		return Comparison(middle[0], middle[1], difference, None, TOO_FEW)
+	if min(len(reference), len(other)) < needed:
+		return Comparison(middle[0], middle[1], difference, None, TOO_FEW if needed == MIN_RUNS else MISSING_RUNS)
 	variation = max(max(values) - min(values) for values in (reference, other))
 	# A folga cobre só o arredondamento de ponto flutuante quando as execuções são idênticas.
 	if abs(difference) <= variation + 1e-9 * max(1.0, abs(middle[0]), abs(middle[1])):
@@ -1656,9 +1661,15 @@ def conditions(group: TestGroup, metric: Metric) -> set:
 		if pick(run, "execution") == "Executed" and metric.read(pick(run, "summary")) is not None}
 
 
-def compare_groups(base: Optional[TestGroup], other: Optional[TestGroup], metric: Metric) -> Comparison:
-	result = compare_values(base.values(metric) if base else [], other.values(metric) if other else [], metric.better)
-	if base and other and result.difference is not None and conditions(base, metric) != conditions(other, metric):
+def mixes_locomotion(group: TestGroup) -> bool:
+	"""Perfis diferentes entre configurações são o objetivo da comparação; dentro de uma só, a mediana não descreve nenhum deles."""
+	return len({json.dumps([pick(run, "locomotionProfile"), pick(run, "featureMask")]) for run in group.runs if pick(run, "execution") == "Executed"}) > 1
+
+
+def compare_groups(base: Optional[TestGroup], other: Optional[TestGroup], metric: Metric, needed: int = MIN_RUNS) -> Comparison:
+	result = compare_values(base.values(metric) if base else [], other.values(metric) if other else [], metric.better, needed)
+	if base and other and result.difference is not None and (conditions(base, metric) != conditions(other, metric)
+		or mixes_locomotion(base) or mixes_locomotion(other)):
 		return Comparison(result.reference, result.other, result.difference, None, NOT_COMPARABLE)
 	return result
 
@@ -1821,6 +1832,529 @@ def compare_details(document: Document, test_id: str, names: Sequence[str], suit
 			document.paragraph("Indisponíveis em todas as configurações: %s" % "; ".join(absent))
 
 
+# --- Fase 2 ------------------------------------------------------------------------------------------------------------
+
+FEET = ("l", "r")
+SEVERE_CONTACT = 0.8
+# Sola considerada rente ao chão e sola considerada fora dele. cm.
+LOW_SOLE = 2.0
+HIGH_SOLE = 3.0
+FLOATING_CONTACT = 0.5
+# Deslocamento em um quadro que só um teleporte explica. cm.
+MAX_FOOT_STEP = 40.0
+NOMINAL_FRAME = 1.0 / 60.0
+POSE_POINTS = ("hand_l", "hand_r", "foot_l", "foot_r")
+# Afastamento da pose de repouso que conta como resposta. cm.
+POSE_CHANGE = 2.0
+# Acima disto o personagem já se movia quando a entrada chegou: não há pose de repouso de onde partir. cm/s.
+RESTING_SPEED = 10.0
+ALL_FEATURES = 0x7FFFFFFF
+
+FRAME_MEASURE_COLUMNS = ("time_s", "dt_s", "valid", "on_ground", "speed_h", "root_x", "root_y", "root_z", "root_yaw") + tuple(
+	"%s_%s" % (point, axis) for point in ("pelvis", "ball_l", "ball_r") + POSE_POINTS for axis in "xyz") + tuple(
+	"%s_%s" % (name, foot) for foot in FEET for name in ("contact", "in_contact", "slide", "stance_path", "stance_time", "sole_height"))
+
+
+def severe_slide(session: Session) -> Number:
+	"""Limiar fixo, e não o gravado na sessão: configurações diferentes têm de ser julgadas pela mesma régua."""
+	total, measured = 0.0, False
+	for foot in FEET:
+		for slide, contact, held, grounded, duration in zip(session.column("slide_" + foot), session.column("contact_" + foot),
+			session.column("in_contact_" + foot), session.column("on_ground"), session.column("dt_s")):
+			if slide is None or contact is None or held is None or grounded is None:
+				continue
+			measured = True
+			if slide >= DEFAULT_SEVERE and contact >= SEVERE_CONTACT and held and grounded:
+				total += slide * (duration or NOMINAL_FRAME)
+	return total if measured else None
+
+
+def stance_paths(session: Session, foot: str) -> List[float]:
+	"""Caminho total de cada fase de apoio. O acumulador da telemetria recomeça a cada fase: vale o último valor antes disso."""
+	paths: List[float] = []
+	previous: Number = None
+	for elapsed, path in zip(session.column("stance_time_" + foot), session.column("stance_path_" + foot)):
+		if elapsed is None or path is None:
+			previous = None
+			continue
+		if previous is None or elapsed < previous:
+			paths.append(path)
+		else:
+			paths[-1] = path
+		previous = elapsed
+	return paths
+
+
+def mean_stance_path(session: Session) -> Number:
+	"""Média, e não mediana: um apoio ruim entre dez bons é justamente o que se vê."""
+	return max((statistics.fmean(paths) for paths in (stance_paths(session, foot) for foot in FEET) if paths), default=None)
+
+
+def low_sole_travel(session: Session) -> Number:
+	"""Não olha a curva de contato: um pé que arrasta com a curva dizendo "no ar" também aparece aqui."""
+	total, measured = 0.0, False
+	for foot in FEET:
+		xs, ys = session.column("ball_%s_x" % foot), session.column("ball_%s_y" % foot)
+		for index, height in enumerate(session.column("sole_height_" + foot)):
+			if index == 0 or height is None or None in (xs[index], ys[index], xs[index - 1], ys[index - 1]):
+				continue
+			measured = True
+			step = math.hypot(xs[index] - xs[index - 1], ys[index] - ys[index - 1])
+			if height < LOW_SOLE and step < MAX_FOOT_STEP:
+				total += step
+	return total if measured else None
+
+
+def floating_percent(session: Session) -> Number:
+	valid = session.columns.get("valid")
+	frames = len(session.times) if valid is None else sum(1 for value in valid if value != 0.0)
+	pairs = [(contact, height) for foot in FEET for contact, height in zip(session.column("contact_" + foot), session.column("sole_height_" + foot))
+		if contact is not None and height is not None]
+	if not pairs:
+		return None
+	return 100.0 * sum(1 for contact, height in pairs if contact >= FLOATING_CONTACT and height > HIGH_SOLE) / (frames * len(FEET))
+
+
+def max_penetration(session: Session) -> Number:
+	heights = [height for foot in FEET for held, height in zip(session.column("in_contact_" + foot), session.column("sole_height_" + foot))
+		if held and height is not None]
+	return max(0.0, -min(heights)) if heights else None
+
+
+def min_pelvis_height(session: Session) -> Number:
+	return min((pelvis - root for pelvis, root in zip(session.column("pelvis_z"), session.column("root_z"))
+		if pelvis is not None and root is not None), default=None)
+
+
+def pose_point(session: Session, name: str) -> List[Optional[Tuple[float, float, float]]]:
+	"""Posição a partir da pelve e na orientação da raiz: a cápsula levar o corpo inteiro não é a pose responder."""
+	points: List[Optional[Tuple[float, float, float]]] = []
+	columns = [session.column("%s_%s" % (bone, axis)) for bone in (name, "pelvis") for axis in "xyz"]
+	for x, y, z, pelvis_x, pelvis_y, pelvis_z, yaw in zip(*columns, session.column("root_yaw")):
+		if None in (x, y, z, pelvis_x, pelvis_y, pelvis_z, yaw):
+			points.append(None)
+			continue
+		cosine, sine = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+		points.append((cosine * (x - pelvis_x) + sine * (y - pelvis_y), cosine * (y - pelvis_y) - sine * (x - pelvis_x), z - pelvis_z))
+	return points
+
+
+def pose_response(session: Session) -> Number:
+	"""Desconta o que a mão ou o pé já se mexia em repouso: respirar ou trocar o peso de perna não é responder."""
+	start = next((event.time for event in session.events if event.name == "InputStart"), None)
+	if start is None:
+		return None
+	rest = sum(1 for time in session.times if time <= start) - 1
+	speed = session.column("speed_h")
+	if rest < 0 or speed[rest] is None or speed[rest] > RESTING_SPEED:
+		return None
+	found: List[float] = []
+	for name in POSE_POINTS:
+		points = pose_point(session, name)
+		origin = points[rest]
+		if origin is None:
+			continue
+		drift = max((math.dist(points[index], points[index - 1]) / (session.times[index] - session.times[index - 1]) for index in range(1, rest + 1)
+			if points[index] is not None and points[index - 1] is not None and session.times[index] > session.times[index - 1]), default=0.0)
+		for time, point in zip(session.times[rest + 1:], points[rest + 1:]):
+			if point is not None and math.dist(point, origin) > POSE_CHANGE + drift * (time - start):
+				found.append(time - start)
+				break
+	return min(found, default=None)
+
+
+def from_worst_foot(statistic: str, name: str) -> Callable[[Any], Number]:
+	readers = [from_distribution(statistic, foot, name) for foot in ("footLeft", "footRight")]
+	return lambda summary: max((value for value in (reader(summary) for reader in readers) if value is not None), default=None)
+
+
+def from_frames(key: str) -> Callable[[Any], Number]:
+	return lambda summary: number(pick(summary, "frames", key))
+
+
+@dataclass(frozen=True)
+class FrameMeasure:
+	metric: Metric
+	measure: Callable[[Session], Number]
+	definition: str
+
+
+def frame_measure(key: str, label: str, unit: str, decimals: int, better: str, measure: Callable[[Session], Number], definition: str) -> FrameMeasure:
+	return FrameMeasure(Metric(key, label, unit, DERIVED, decimals, better, from_frames(key)), measure, definition)
+
+
+# As chaves começam como as de CONTACT_METRICS quando a medida depende do contato ou do piso sob o pé.
+FRAME_MEASURES = (
+	frame_measure("slide_severe", "Deslizamento elevado acumulado", "cm", 1, "menor", severe_slide,
+		"soma dos dois pés do caminho percorrido a 30 cm/s ou mais, com contato de 0,8 ou mais e o pé apoiado no chão"),
+	frame_measure("stance_path_mean", "Deslizamento por apoio, média do pior pé", "cm", 2, "menor", mean_stance_path,
+		"caminho total de cada fase de apoio, em média, no pé com a maior média"),
+	frame_measure("slide_low_sole", "Arrasto rente ao chão", "cm", 1, "menor", low_sole_travel,
+		"soma dos dois pés do caminho horizontal com a sola a menos de 2 cm do piso, com ou sem contato marcado pela animação"),
+	frame_measure("floating_share", "Quadros flutuando em apoio", "%", 1, "menor", floating_percent,
+		"quadros com contato de 0,5 ou mais e a sola a mais de 3 cm do piso, sobre todos os quadros dos dois pés"),
+	frame_measure("penetration_max", "Penetração máxima da sola", "cm", 2, "menor", max_penetration, "maior profundidade da sola sob o piso com o pé apoiado"),
+	frame_measure("pelvis_min", "Altura mínima da pelve", "cm", 1, "", min_pelvis_height, "menor altura da pelve sobre a raiz"),
+	frame_measure("pose_response", "Entrada até a pose responder", "s", 3, "menor", pose_response,
+		"da primeira entrada até uma mão ou um pé se afastar 2 cm da pose de repouso, visto da pelve e já descontado o que se mexia parado"),
+)
+
+PHASE2_METRICS = [
+	FRAME_MEASURES[0].metric,
+	Metric("slide_p95_worst", "Deslizamento p95 do pior pé", "cm/s", DERIVED, 1, "menor", from_worst_foot("p95", "slideSpeed")),
+	Metric("slide_max_worst", "Deslizamento máximo do pior pé", "cm/s", DERIVED, 1, "menor", from_worst_foot("max", "slideSpeed")),
+	Metric("stance_path_median_worst", "Deslizamento por apoio, mediana do pior pé", "cm", DERIVED, 2, "menor", from_worst_foot("median", "stancePath")),
+	Metric("stance_path_max_worst", "Deslizamento por apoio, máximo do pior pé", "cm", DERIVED, 2, "menor", from_worst_foot("max", "stancePath")),
+] + [item.metric for item in FRAME_MEASURES[1:6]] + [
+	METRIC["steady_speed"], METRIC["release_to_stop"], METRIC["braking_distance"], METRIC["input_to_motion"], FRAME_MEASURES[6].metric]
+PHASE2_METRIC = {metric.key: metric for metric in PHASE2_METRICS}
+
+# Teste, redução mínima do deslizamento elevado em relação à referência (%).
+SLIDE_GOALS = (("HM_010", 40.0), ("HM_029", 40.0), ("HM_023", 30.0))
+# Aumento tolerado do início da resposta da pose. s.
+RESPONSE_GOAL = 0.05
+REACHED = "meta alcançada na medição, falta a confirmação visual"
+NOT_REACHED = "meta não alcançada"
+
+
+def measure_frames(run: Dict[str, Any], root: Path) -> str:
+	"""Acrescenta ao resumo as medidas tiradas dos quadros. Devolve o motivo quando não há de onde tirá-las."""
+	directory = evidence_directory(run, root)
+	if directory is None:
+		return "pasta da sessão indisponível"
+	try:
+		session = load_session(directory, FRAME_MEASURE_COLUMNS)
+	except InputError as error:
+		return hide_local_paths(str(error))
+	if not session.times:
+		return "sessão sem quadros"
+	summary = pick(run, "summary")
+	run["summary"] = dict(summary if isinstance(summary, dict) else {}, frames={item.metric.key: item.measure(session) for item in FRAME_MEASURES})
+	return ""
+
+
+def reduction(reference: Number, other: Number) -> Number:
+	"""Quanto diminuiu em relação à referência, em %. Negativo = aumentou. Sem base quando a referência é zero."""
+	return 100.0 * (reference - other) / reference if reference is not None and other is not None and reference > 0.0 else None
+
+
+def executed(group: Optional[TestGroup]) -> int:
+	return sum(1 for run in group.runs if pick(run, "execution") == "Executed") if group else 0
+
+
+def not_applicable(group: Optional[TestGroup]) -> bool:
+	"""O original não tem os componentes que alguns testes exercitam: repetir não mudaria isso."""
+	return group is not None and all(pick(run, "execution") == "Unsupported" for run in group.runs)
+
+
+def is_neutral(suite: Suite) -> bool:
+	"""Personagem do HumanMotion com tudo desligado: serve para provar que instalar os componentes não muda nada."""
+	runs = [run for run in suite.runs if pick(run, "execution") == "Executed"]
+	return bool(runs) and all(pick(run, "locomotionPassthrough") is True or number(pick(run, "featureMask")) == 0.0 for run in runs)
+
+
+def slide_goal(item: Comparison, wanted: float) -> Tuple[str, str]:
+	share = reduction(item.reference, item.other)
+	if item.verdict not in (WITHIN, ABOVE):
+		return "sem conclusão: %s" % item.verdict.replace(", sem conclusão", ""), "muted"
+	if share is None:
+		return "sem conclusão: a referência não tem deslizamento elevado", "muted"
+	if share < wanted:
+		return NOT_REACHED, "serious"
+	return (REACHED, "good") if item.effect == "melhora" else ("sem conclusão: %s" % WITHIN, "muted")
+
+
+def response_goal(items: Dict[str, Comparison], lacking: Iterable[str] = ()) -> Tuple[Number, str, str, str]:
+	"""Pior aumento entre os testes, o teste, a leitura e a cor. A meta fala de todos: um teste sem conclusão, ou que nem foi
+	executado (lacking), impede dá-la por alcançada."""
+	usable = {test_id: item for test_id, item in items.items() if item.verdict in (WITHIN, ABOVE)}
+	if not usable:
+		return None, NA, "sem conclusão: nenhum teste com execuções suficientes dos dois lados", "muted"
+	worst = max(usable, key=lambda test_id: usable[test_id].difference)
+	added = usable[worst].difference
+	if added > RESPONSE_GOAL + 1e-9:
+		return added, worst, NOT_REACHED, "serious"
+	# Medida só na referência, ela sumiu na configuração. Só na configuração, a referência não tem o que o teste exercita.
+	pending = set(lacking) | {test_id for test_id, item in items.items()
+		if item.verdict in (TOO_FEW, MISSING_RUNS, NOT_COMPARABLE) or (item.verdict == NA and item.reference is not None)}
+	if pending:
+		return added, worst, "sem conclusão: %s" % plural(len(pending), "teste sem comparação válida", "testes sem comparação válida"), "muted"
+	return added, worst, REACHED, "good"
+
+
+def phase2_folders(folder: Path, reference: str, chosen: Optional[Sequence[str]]) -> List[Path]:
+	if not folder.is_dir():
+		raise InputError("pasta de resultados não encontrada: %s" % folder)
+	if chosen:
+		names = [name for name in dict.fromkeys(chosen) if name != reference]
+	else:
+		# O aquecimento só existe para que a primeira execução não pague o carregamento.
+		names = sorted(path.name for path in folder.iterdir() if path.is_dir() and path.name != reference
+			and not path.name.startswith("Aquecimento_") and any(path.glob("HM_*_run*.json")))
+	if not names:
+		raise InputError("nenhuma configuração para comparar com %s em %s" % (reference, folder))
+	return [folder / name for name in [reference] + names]
+
+
+def pace_differences(suite: Suite, other: Suite) -> List[str]:
+	"""Testes de percurso fixo em que os passos duraram outro tempo: o personagem percorre o mesmo caminho em outra velocidade."""
+	def durations(group: TestGroup) -> List[Number]:
+		run = next((run for run in group.runs if pick(run, "execution") == "Executed"), {})
+		steps = pick(run, "paces") or pick(run, "inputs")
+		return [number(pick(step, "duration")) for step in steps] if isinstance(steps, list) else []
+
+	changed = []
+	for test_id in sorted(set(suite.groups) & set(other.groups)):
+		first, second = durations(suite.groups[test_id]), durations(other.groups[test_id])
+		if len(first) == len(second) and any(a is not None and b is not None and abs(a - b) > 0.01 for a, b in zip(first, second)):
+			changed.append(test_id)
+	return changed
+
+
+def speeds_text(suite: Suite) -> str:
+	found = {tuple(number(pick(run, "declaredSpeeds", gait)) for gait in ("walk", "run", "sprint")) for run in suite.runs if pick(run, "declaredSpeeds")}
+	return "; ".join(sorted(" / ".join(format_number(value, 0) for value in speeds) for speeds in found)) or NA
+
+
+def features_text(suite: Suite) -> str:
+	"""Por padrão o componente liga todos os bits; um número de dez algarismos não diria isso a ninguém."""
+	names = {0.0: "nenhuma", float(ALL_FEATURES): "todas"}
+	return ", ".join(sorted({names.get(number(pick(run, "featureMask")), text_of(pick(run, "featureMask"))) for run in suite.runs}))
+
+
+def run_record(run: Dict[str, Any]) -> Dict[str, Any]:
+	done = pick(run, "execution") == "Executed"
+	checks = pick(run, "checks")
+	return {"runIndex": number(pick(run, "runIndex")), "sessionId": pick(run, "summary", "sessionId"), "execution": pick(run, "execution"),
+		"quality": pick(run, "quality"), "metrics": {metric.key: metric.read(pick(run, "summary")) if done else None for metric in PHASE2_METRICS},
+		"failures": [{"name": str(pick(check, "name")), "functional": pick(check, "functional") is True}
+			for check in (checks if isinstance(checks, list) else ()) if check_failed(check)]}
+
+
+def report_phase2(folder: Path, root: Path, reference_name: str, chosen: Optional[Sequence[str]], tests: Optional[Sequence[str]],
+	runs: int) -> Tuple[Document, Dict[str, Any]]:
+	needed = max(MIN_RUNS, runs)
+	suites = [load_suite(directory) for directory in phase2_folders(folder, reference_name, chosen)]
+	names = [suite.directory.name for suite in suites]
+	warnings: List[str] = []
+	if tests:
+		for suite in suites:
+			suite.groups = {test_id: group for test_id, group in suite.groups.items() if test_id in tests}
+	ids = [test_id for test_id in test_ids(*suites) if any(test_id in suite.groups for suite in suites)]
+	if not ids:
+		raise InputError("nenhum dos testes pedidos tem resultado em %s" % folder)
+	reference, others = suites[0], list(zip(names[1:], suites[1:]))
+
+	lacking: Dict[str, List[str]] = {}
+	for name, suite in zip(names, suites):
+		if suite.ignored:
+			warnings.append("%s, arquivos ignorados: %s" % (name, ", ".join(suite.ignored)))
+		warnings += ["%s, %s: medianas podem misturar condições diferentes" % (name, problem) for problem in mixed_conditions(suite)]
+		lacking[name] = [test_id for test_id in tests or EXPECTED_TEST_IDS
+			if executed(suite.groups.get(test_id)) < needed and not not_applicable(suite.groups.get(test_id))]
+		if lacking[name]:
+			warnings.append("%s, execuções que faltam: %s" % (name, ", ".join("%s (%d de %d)" % (test_id, executed(suite.groups.get(test_id)), needed)
+				for test_id in lacking[name])))
+		unread: Dict[str, List[str]] = {}
+		for test_id in ids:
+			for run in suite.groups[test_id].runs if test_id in suite.groups else ():
+				problem = measure_frames(run, root) if pick(run, "execution") == "Executed" else ""
+				if problem:
+					unread.setdefault(problem, []).append("%s execução %s" % (test_id, text_of(pick(run, "runIndex"))))
+		warnings += ["%s, medidas por quadro indisponíveis em %s: %s" % (name, ", ".join(found), problem) for problem, found in unread.items()]
+	incomplete = sum(len(found) for found in lacking.values())
+	builds = {json.dumps(pick(run, "build"), sort_keys=True) for suite in suites for run in suite.runs if pick(run, "execution") == "Executed"}
+	if len(builds) > 1:
+		warnings.append("as configurações foram medidas com compilações diferentes dos módulos: a diferença pode vir do código, e não do perfil")
+
+	results = {(test_id, name, metric.key): compare_groups(reference.groups.get(test_id), suite.groups.get(test_id), metric, needed)
+		for test_id in ids for name, suite in others for metric in PHASE2_METRICS}
+	states = [(test_id, name, item) for test_id in ids for name, suite in others if test_id in reference.groups and test_id in suite.groups
+		for item in status_regressions(reference.groups[test_id], suite.groups[test_id])]
+	neutral = [name for name, suite in others if is_neutral(suite)]
+
+	document = Document("Fase 2: %s" % " × ".join(names), "Fase 2", "referência %s" % reference_name)
+	document.paragraph("Cada valor é a mediana das execuções, com o mínimo e o máximo entre parênteses; redução = quanto a mediana diminuiu em relação a %s,"
+		" negativa quando aumentou" % reference_name)
+	document.paragraph("Uma diferença só é lida como melhora ou piora com pelo menos %d execuções de cada lado e quando supera a maior amplitude entre elas;"
+		" não é um teste de significância" % needed)
+	for text in warnings:
+		document.warning(text)
+	if incomplete:
+		document.warning("a coleta está incompleta: este relatório não permite concluir que houve melhora no conjunto")
+
+	document.heading("Condições")
+	document.table(["Configuração", "Testes", "Personagem", "Perfil de locomoção", "Funcionalidades", "Andar / correr / sprint declarados (cm/s)"],
+		[[name, "%d" % len(suite.groups), condition_text(suite, "pawnClass"), condition_text(suite, "locomotionProfile"), features_text(suite),
+			speeds_text(suite)] for name, suite in zip(names, suites)], "lrllll")
+	for name, suite in others:
+		changed = pace_differences(reference, suite)
+		if changed:
+			document.paragraph("%s tem outra velocidade e levou outro tempo no mesmo percurso em %s: ali, somas em cm e porcentagens cobrem durações diferentes"
+				% (name, ", ".join(changed)))
+
+	goals = phase2_goals(document, names[0], [name for name, _ in others if name not in neutral], tests or EXPECTED_TEST_IDS, ids, results, lacking)
+
+	document.heading("Neutralidade")
+	if not neutral:
+		document.paragraph("Nenhuma configuração foi medida com o HumanMotion desligado: não há como separar o efeito do perfil do efeito da instalação")
+	for name in neutral:
+		phase2_neutrality(document, name, names[0], ids, results, [item for item in states if item[1] == name])
+
+	document.heading("Visão geral")
+	document.table(["Configuração", "Possíveis melhoras", "Possíveis pioras", "Mudanças sem direção", "Dentro da variação", "Sem conclusão", "Indisponíveis"],
+		[[name] + ["%d" % sum(1 for (_, other, _), item in results.items() if other == name and accept(item)) for accept in (
+			lambda item: item.effect == "melhora", lambda item: item.effect == "regressão", lambda item: item.effect == "mudança",
+			lambda item: item.verdict == WITHIN, lambda item: item.verdict in (TOO_FEW, MISSING_RUNS, NOT_COMPARABLE), lambda item: item.verdict == NA)]
+			for name, _ in others], "lrrrrrr")
+	document.paragraph("Contagem de pares teste e métrica; com tantas comparações, algumas diferenças acima da variação são esperadas por acaso")
+
+	document.heading("Falhas")
+	failures = [[test_id, name, Cell(*QUALITY.get(worst_status(group, "quality", QUALITY), (NA, "muted"))), "; ".join(failed_checks(group))]
+		for test_id in ids for name, group in ((name, suite.groups.get(test_id)) for name, suite in zip(names, suites)) if group and failed_checks(group)]
+	if failures:
+		document.table(["Teste", "Configuração", "Qualidade", "Verificações que falharam"], failures, "lllw")
+	else:
+		document.paragraph("Nenhuma verificação falhou")
+	if states:
+		document.paragraph("O que piorou em relação a %s" % names[0])
+		document.table(["Teste", "Configuração", "Item", names[0], "Na configuração"], [[test_id, name, item, before, after]
+			for test_id, name, (item, before, after) in states], "lllll")
+
+	charted = suites[:4]
+	document.heading("Medidas por teste")
+	if len(suites) > len(charted):
+		document.paragraph("Os gráficos mostram as quatro primeiras configurações; as tabelas trazem todas")
+	for key in ("slide_severe", "stance_path_mean", "pose_response"):
+		metric = PHASE2_METRIC[key]
+		points = [DotRow(next(suite.groups[test_id].label for suite in suites if test_id in suite.groups),
+			[spread_point(suite.groups[test_id].values(metric)) if test_id in suite.groups else None for suite in charted]) for test_id in ids]
+		document.figure(metric.label, metric.unit, metric.nature, dot_range_chart(metric.label, metric.unit, points, names[:4], decimals=metric.decimals),
+			"valores nas tabelas por teste", [(index + 1, name) for index, name in enumerate(names[:4])],
+			"Ponto = mediana entre execuções; traço = mínimo a máximo")
+
+	document.heading("Tabelas por teste")
+	for test_id in ids:
+		phase2_details(document, test_id, names, suites, results)
+
+	document.heading("Como cada medida é calculada")
+	document.bullets(["%s: %s" % (item.metric.title, item.definition) for item in FRAME_MEASURES])
+	document.paragraph("As demais vêm do resumo da telemetria. Tempos têm resolução de um quadro; somas em cm crescem com a duração e com o número de passos")
+	document.paragraph("Nenhuma destas medidas substitui olhar o movimento: um pé pode deslizar menos porque ficou preso")
+	document.paragraph(NATURE_NOTE)
+	return document, phase2_data(names, suites, ids, needed, results, goals, neutral, warnings, incomplete)
+
+
+def phase2_goals(document: Document, reference: str, names: Sequence[str], expected: Sequence[str], ids: Sequence[str],
+	results: Dict[Tuple[str, str, str], Comparison], lacking: Dict[str, List[str]]) -> List[Dict[str, Any]]:
+	"""Metas da especificação. A palavra final é visual: aqui só se diz se a medição permite afirmá-las."""
+	document.heading("Metas")
+	goals: List[Dict[str, Any]] = []
+	rows: List[Sequence[CellLike]] = []
+	severe = PHASE2_METRIC["slide_severe"]
+	for name in names:
+		for test_id, wanted in SLIDE_GOALS:
+			if test_id not in expected:
+				continue
+			item = results.get((test_id, name, severe.key), Comparison(None, None, None, None, NA))
+			share = reduction(item.reference, item.other)
+			reading, tone = slide_goal(item, wanted)
+			goals.append({"configuration": name, "test": test_id, "metric": severe.key, "goalReductionPercent": wanted, "reference": item.reference,
+				"value": item.other, "reductionPercent": share, "reached": reading == REACHED, "reading": reading})
+			rows.append([name, test_id, severe.title, "redução de %s%%" % format_number(wanted, 0), format_number(item.reference, severe.decimals),
+				format_number(item.other, severe.decimals), NA if share is None else format_number(share, 0, signed=True) + "%", Cell(reading, tone)])
+		response = PHASE2_METRIC["pose_response"]
+		added, worst, reading, tone = response_goal({test_id: results[test_id, name, response.key] for test_id in ids}, lacking[reference] + lacking[name])
+		item = results.get((worst, name, response.key))
+		goals.append({"configuration": name, "test": None if item is None else worst, "metric": response.key, "goalMaxIncrease": RESPONSE_GOAL,
+			"reference": item.reference if item else None, "value": item.other if item else None, "increase": added, "reached": reading == REACHED, "reading": reading})
+		rows.append([name, "todos" if item is None else "pior: %s" % worst, response.title, "no máximo %s s a mais" % format_number(RESPONSE_GOAL, 2),
+			format_number(item.reference if item else None, response.decimals), format_number(item.other if item else None, response.decimals),
+			NA if added is None else format_number(added, 3, signed=True) + " s", Cell(reading, tone)])
+	if rows:
+		document.table(["Configuração", "Teste", "Medida", "Meta", reference, "Na configuração", "Redução ou diferença", "Leitura"], rows, "llllrrrl")
+	else:
+		document.paragraph("Nenhuma configuração com perfil ativo para avaliar")
+	return goals
+
+
+def phase2_neutrality(document: Document, name: str, reference: str, ids: Sequence[str], results: Dict[Tuple[str, str, str], Comparison],
+	states: Sequence[Tuple[str, str, Tuple[str, str, str]]]) -> None:
+	document.paragraph("%s é o personagem do HumanMotion com tudo desligado: uma diferença acima da variação em relação a %s vem da instalação, e não do perfil"
+		% (name, reference))
+	compared = {(test_id, metric.key): results[test_id, name, metric.key] for test_id in ids for metric in PHASE2_METRICS}
+	different = [(test_id, PHASE2_METRIC[key], item) for (test_id, key), item in compared.items() if item.verdict == ABOVE]
+	if different:
+		document.table(["Teste", "Medida", reference, name, "Diferença", "Variação"], [[test_id, metric.title, format_number(item.reference, metric.decimals),
+			format_number(item.other, metric.decimals), format_number(item.difference, metric.decimals, signed=True), format_number(item.variation, metric.decimals)]
+			for test_id, metric, item in different], "llrrrr")
+	if states:
+		document.paragraph("%s tem %s" % (name, plural(len(states), "estado ou verificação pior", "estados ou verificações piores")))
+	judged = sum(1 for item in compared.values() if item.verdict in (WITHIN, ABOVE))
+	if not judged:
+		document.paragraph("Sem conclusão: nenhuma medida com execuções suficientes dos dois lados")
+	elif not different:
+		document.paragraph("Nenhuma diferença acima da variação em %s" % plural(judged, "par teste e métrica", "pares teste e métrica"))
+
+
+def phase2_details(document: Document, test_id: str, names: Sequence[str], suites: Sequence[Suite],
+	results: Dict[Tuple[str, str, str], Comparison]) -> None:
+	groups = [suite.groups.get(test_id) for suite in suites]
+	with document.details(next(group.label for group in groups if group), safe_name(test_id)):
+		document.table(["Configuração", "Execuções concluídas", "Execução", "Qualidade"], [[name, "%d de %d" % (executed(group), len(group.runs)),
+			status_cell(group, "execution", EXECUTION), status_cell(group, "quality", QUALITY)] if group else [name, "0", Cell("Sem resultado", "muted"), NA]
+			for name, group in zip(names, groups)], "lrll")
+		headers = ["Medida"] + list(names)
+		for name in names[1:]:
+			headers += ["Redução em %s" % name, "Leitura de %s" % name]
+		rows: List[Sequence[CellLike]] = []
+		absent: List[str] = []
+		for metric in PHASE2_METRICS:
+			values = [group.values(metric) if group else [] for group in groups]
+			if not any(values):
+				absent.append(metric.label)
+				continue
+			row: List[CellLike] = [metric.title] + [format_spread(item, metric.decimals) for item in values]
+			for name in names[1:]:
+				item = results[test_id, name, metric.key]
+				share = reduction(item.reference, item.other)
+				row += [NA if share is None else format_number(share, 0, signed=True) + "%", verdict_cell(item)]
+			rows.append(row)
+		if rows:
+			document.table(headers, rows, "l" + "r" * len(names) + "rl" * (len(names) - 1))
+		if absent:
+			document.paragraph("Indisponíveis em todas as configurações: %s" % "; ".join(absent))
+
+
+def phase2_data(names: Sequence[str], suites: Sequence[Suite], ids: Sequence[str], needed: int, results: Dict[Tuple[str, str, str], Comparison],
+	goals: List[Dict[str, Any]], neutral: Sequence[str], warnings: Sequence[str], incomplete: int) -> Dict[str, Any]:
+	"""O mesmo conteúdo do relatório, com as medidas brutas de cada execução."""
+	def statistics_of(group: TestGroup, test_id: str, name: str, metric: Metric) -> Dict[str, Any]:
+		values = group.values(metric)
+		data: Dict[str, Any] = {"values": values, "median": statistics.median(values) if values else None, "min": min(values, default=None),
+			"max": max(values, default=None)}
+		item = results.get((test_id, name, metric.key))
+		if item:
+			data.update(reductionPercent=reduction(item.reference, item.other), verdict=item.verdict, effect=item.effect or None)
+		return data
+
+	tests = []
+	for test_id in ids:
+		found = [(name, suite.groups[test_id]) for name, suite in zip(names, suites) if test_id in suite.groups]
+		tests.append({"id": test_id, "title": found[0][1].title, "configurations": {name: {"executed": executed(group),
+			"execution": worst_status(group, "execution", EXECUTION), "quality": worst_status(group, "quality", QUALITY),
+			"runs": [run_record(run) for run in group.runs],
+			"metrics": {metric.key: statistics_of(group, test_id, name, metric) for metric in PHASE2_METRICS}} for name, group in found}})
+	return {"schemaVersion": 1, "created": datetime.datetime.now().replace(microsecond=0).isoformat(), "reference": names[0], "requiredRuns": needed,
+		"complete": incomplete == 0,
+		"configurations": [{"name": name, "neutral": name in neutral, "pawnClass": condition_text(suite, "pawnClass"),
+			"locomotionProfile": condition_text(suite, "locomotionProfile"), "featureMask": condition_text(suite, "featureMask"),
+			"declaredSpeeds": speeds_text(suite)} for name, suite in zip(names, suites)],
+		"metrics": [{"key": metric.key, "label": metric.label, "unit": metric.unit, "nature": metric.nature, "better": metric.better or None,
+			"definition": next((item.definition for item in FRAME_MEASURES if item.metric.key == metric.key), None)} for metric in PHASE2_METRICS],
+		"goals": goals, "warnings": [hide_local_paths(text) for text in warnings], "tests": tests}
+
+
 # --- Benchmark ---------------------------------------------------------------------------------------------------------
 
 TIMINGS = [("frame_ms", "Quadro"), ("game_ms", "Game thread"), ("render_ms", "Render thread"), ("rhi_ms", "RHI thread"), ("gpu_ms", "GPU")]
@@ -1963,7 +2497,7 @@ def difference_text(item: PairedDifference) -> Cell:
 
 
 def is_control(first: Arm, second: Arm) -> bool:
-	keys = ("pawnClass", "telemetryLevel", "debugDraw", "hud")
+	keys = ("pawnClass", "telemetryLevel", "debugDraw", "hud", "locomotionProfile", "featureMask")
 	return bool(first.setup and second.setup) and all(pick(first.setup, key) == pick(second.setup, key) for key in keys)
 
 
@@ -2060,10 +2594,10 @@ def report_benchmark(path: Path) -> Document:
 	document.heading("Configuração e ambiente")
 	setup = [arm for arm in data.arms if arm.setup]
 	if setup:
-		document.table(["Configuração", "Personagem", "Telemetria", "Desenho de depuração", "HUD"], [[arm.name] + [text_of(pick(arm.setup, key))
-			for key in ("pawnClass", "telemetryLevel", "debugDraw", "hud")] for arm in setup], "lllll")
+		document.table(["Configuração", "Personagem", "Telemetria", "Desenho de depuração", "HUD", "Perfil de locomoção", "Funcionalidades"], [[arm.name] + [text_of(pick(arm.setup, key))
+			for key in ("pawnClass", "telemetryLevel", "debugDraw", "hud", "locomotionProfile", "featureMask")] for arm in setup], "lllllll")
 	facts: List[Sequence[CellLike]] = [[label, text_of(pick(data.info, key))] for label, key in (("Semente da ordem", "seed"), ("Blocos", "blocks"),
-		("Quadros por configuração e bloco", "framesPerArm"), ("Quadros de acomodação", "settleFrames"))]
+		("Quadros por configuração e bloco", "framesPerArm"), ("Quadros de acomodação", "settleFrames"), ("Personagens em cena", "characters"))]
 	facts += [[label, text_of(pick(data.info, "environment", key))] for label, key in (("Processador", "cpu"), ("Placa de vídeo", "gpu"),
 		("Versão da engine", "engineVersion"), ("Mapa", "map"), ("Resolução", "resolution"), ("Compilação", "buildConfiguration"))]
 	if isinstance(variables, dict):
@@ -2075,7 +2609,7 @@ def report_benchmark(path: Path) -> Document:
 
 # --- Índice ------------------------------------------------------------------------------------------------------------
 
-KIND_ORDER = {"Bateria": 0, "Comparação": 1, "Benchmark": 2, "Sessão": 3}
+KIND_ORDER = {"Bateria": 0, "Comparação": 1, "Fase 2": 2, "Benchmark": 3, "Sessão": 4}
 
 
 def report_index(reports: Path) -> str:
@@ -2169,6 +2703,12 @@ def build_parser() -> Parser:
 	command.add_argument("input", help="pasta com os resultados <Id>_run<N>.json, ou um diário .jsonl")
 	command = commands.add_parser("compare", parents=[common, output], help="configurações B, C... em relação a A")
 	command.add_argument("inputs", nargs="+", help="duas ou mais pastas de resultados; a primeira é a referência")
+	command = commands.add_parser("phase2", parents=[common, output], help="perfis de locomoção em relação ao original, com as metas da fase 2")
+	command.add_argument("input", nargs="?", default="Phase2", help="pasta com uma subpasta de resultados por configuração (padrão: Reports/Phase2)")
+	command.add_argument("--reference", default="A_Original", help="configuração de referência (padrão: A_Original)")
+	command.add_argument("--configurations", nargs="+", help="configurações a comparar, na ordem dada (padrão: todas, menos o aquecimento)")
+	command.add_argument("--tests", nargs="+", help="só estes testes, por exemplo HM_010 HM_029")
+	command.add_argument("--runs", type=int, default=MIN_RUNS, help="execuções esperadas de cada teste; nunca menos de %d" % MIN_RUNS)
 	command = commands.add_parser("benchmark", parents=[common, output], help="comparativo de desempenho")
 	command.add_argument("input", help="arquivo CSV do benchmark")
 	command = commands.add_parser("limits", parents=[common, output], help="referência do personagem original para Config/Game.ini do HumanMotionGASP")
@@ -2208,6 +2748,13 @@ def run(arguments: argparse.Namespace) -> List[Path]:
 			raise InputError("compare precisa de pelo menos duas pastas")
 		sources = [resolve_input(item, root, "Reports") for item in arguments.inputs]
 		return report_compare(sources).write(out, "compare_" + "_vs_".join(safe_name(source.name) for source in sources))
+	if arguments.command == "phase2":
+		source = resolve_input(arguments.input, root, "Reports")
+		document, data = report_phase2(source, root, arguments.reference, arguments.configurations, arguments.tests, arguments.runs)
+		stem = "phase2_" + safe_name(source.name)
+		written = document.write(out, stem)
+		write_text(out / (stem + ".json"), json.dumps(data, ensure_ascii=False, indent=1, allow_nan=False) + "\n")
+		return written + [out / (stem + ".json")]
 	source = resolve_input(arguments.input, root, "Benchmarks")
 	return report_benchmark(source).write(out, "benchmark_" + safe_name(source.stem))
 

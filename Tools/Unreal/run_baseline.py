@@ -1,6 +1,7 @@
 # Copyright (c) 2026 BernardoHille. Todos os direitos reservados.
-"""Baseline A/B/C do HumanMotion, dentro do editor.
+"""Medições comparativas do HumanMotion, dentro do editor.
 
+BASELINE: quanto custa e o que muda por medir.
 A_Original       SandboxCharacter_CMC, sem nada do HumanMotion no personagem.
 B_TelemetryOff   BP_HM_Character com telemetria, HUD e visuais desligados.
 C_TelemetryOn    BP_HM_Character com telemetria Advanced, HUD técnico e visuais ligados.
@@ -8,12 +9,22 @@ C_TelemetryOn    BP_HM_Character com telemetria Advanced, HUD técnico e visuais
 Nas três, o mesmo observador externo (o do executor de testes) mede o personagem: a única diferença é o personagem e o que
 ele carrega. O mapa, o ponto de partida, as entradas, a duração e o teto de 60 quadros por segundo são os mesmos.
 
+FASE 2: o que muda por mover-se de outro jeito.
+A_Original       SandboxCharacter_CMC.
+B_Disabled       BP_HM_Character com o perfil Original e todas as funcionalidades desligadas. Tem de se comportar como A.
+C_Realistic      BP_HM_Character com o perfil Realistic.
+D_Responsive     BP_HM_Character com o perfil Responsive.
+Cada resultado só é aceito se o perfil e a máscara forem lidos de volta no próprio personagem durante o teste.
+
 O roteiro anda pelo tick do editor. Quem o chama recebe a resposta na hora e acompanha por
-Saved/HumanMotion/Reports/Baseline/progress.json (benchmark_progress.json no benchmark). Nada é salvo no projeto.
+progress.json (benchmark_progress.json no benchmark), em Saved/HumanMotion/Reports/Baseline ou Reports/Phase2. Nada é salvo no projeto.
 
 Uso (console Python do editor, com L_HM_AnimationLab aberto e fora do PIE):
 	import sys; sys.path.append(unreal.Paths.project_dir() + 'Tools/Unreal'); import run_baseline; run_baseline.start()
 	run_baseline.start_benchmark()
+	run_baseline.start_phase2()
+	run_baseline.start_phase2(runs=[4, 5], tests=["HM_010", "HM_023"], configurations=["A_Original", "C_Realistic"])
+	run_baseline.start_phase2_benchmark()
 	run_baseline.stop()
 """
 
@@ -26,11 +37,25 @@ import unreal
 LAB_MAP = "/HumanMotionGASP/Maps/L_HM_AnimationLab"
 ORIGINAL = "/Game/Blueprints/SandboxCharacter_CMC.SandboxCharacter_CMC_C"
 DERIVED = "/HumanMotionGASP/Characters/BP_HM_Character.BP_HM_Character_C"
-ALL_TESTS = ["HM_%03d" % index for index in range(1, 31)]
+BASELINE_TESTS = ["HM_%03d" % index for index in range(1, 31)]
+ALL_TESTS = ["HM_%03d" % index for index in range(1, 51)]
 # Um representante de cada família: marchas, paradas, inversão, círculo, rampa, escada, transposição e sequência.
 MAIN_TESTS = ["HM_002", "HM_003", "HM_004", "HM_006", "HM_011", "HM_019", "HM_022", "HM_026", "HM_029", "HM_030"]
-CONFIGURATIONS = {"A_Original": (ORIGINAL, False), "B_TelemetryOff": (DERIVED, False), "C_TelemetryOn": (DERIVED, True)}
-SUBFOLDER = "Reports/Baseline"
+# nome: (classe, HUD e visuais ligados, perfil de locomoção, funcionalidades). Perfil vazio e máscara -1 = o que o personagem traz.
+# O personagem nasce com um perfil que muda o movimento. A baseline mede só o custo de observar: ela o devolve ao original.
+CONFIGURATIONS = {
+	"A_Original": (ORIGINAL, False, "", -1),
+	"B_TelemetryOff": (DERIVED, False, "Original", 0),
+	"C_TelemetryOn": (DERIVED, True, "Original", 0),
+}
+PHASE2 = {
+	"A_Original": (ORIGINAL, False, "", -1),
+	"B_Disabled": (DERIVED, False, "Original", 0),
+	"C_Realistic": (DERIVED, False, "Realistic", -1),
+	"D_Responsive": (DERIVED, False, "Responsive", -1),
+}
+BASELINE_FOLDER = "Baseline"
+PHASE2_FOLDER = "Phase2"
 
 _state = None
 
@@ -45,19 +70,51 @@ def default_plan(runs=3):
 	for run in range(1, runs + 1):
 		names = list(CONFIGURATIONS) if run % 2 else list(reversed(CONFIGURATIONS))
 		for name in names:
-			tests = MAIN_TESTS if name == "B_TelemetryOff" else ALL_TESTS
+			tests = MAIN_TESTS if name == "B_TelemetryOff" else BASELINE_TESTS
 			plan += [(name, name, test, run) for test in tests]
 	return plan
 
 
+def select(chosen, known, what):
+	"""Lista escolhida, na ordem dada. Um nome errado para aqui, e não depois de horas de medição."""
+	if chosen is None:
+		return list(known)
+	chosen = [chosen] if isinstance(chosen, str) else list(chosen)
+	unknown = [str(name) for name in chosen if name not in known]
+	if unknown or not chosen:
+		raise ValueError("%s: %s" % (what, "desconhecido: " + ", ".join(unknown) if unknown else "nenhum escolhido"))
+	return chosen
+
+
+def phase2_plan(runs=3, tests=None, configurations=None, warmup=True):
+	"""runs = quantas repetições, ou a lista dos números delas, para completar uma série sem refazer as anteriores.
+
+	As configurações se alternam a cada teste: interrompida, a série tem o mesmo número de repetições de todas, medidas nas mesmas
+	condições da máquina. A ordem delas se inverte a cada repetição.
+	"""
+	tests = select(tests, ALL_TESTS, "testes")
+	names = select(configurations, PHASE2, "configurações")
+	numbers = list(range(1, runs + 1)) if isinstance(runs, int) else [int(run) for run in runs]
+	if not numbers or min(numbers) < 1:
+		raise ValueError("repetições: ao menos uma, numeradas a partir de 1")
+	plan = [("Aquecimento_%s" % name, name, test, 0) for name in names for test in ("HM_003", "HM_022")] if warmup else []
+	for run in numbers:
+		order = names if run % 2 else list(reversed(names))
+		plan += [(name, name, test, run) for test in tests for name in order]
+	return plan
+
+
 class Driver:
-	def __init__(self, plan, benchmark=None):
-		self.plan, self.benchmark = plan, benchmark
+	def __init__(self, plan, benchmarks=None, configurations=None, folder=BASELINE_FOLDER):
+		"""benchmarks: as opções de cada um, na ordem de plan. Sem elas, plan é a lista de testes."""
+		self.plan, self.benchmarks = plan, benchmarks
+		self.configurations, self.folder = configurations or CONFIGURATIONS, folder
 		# Os visuais técnicos começam desligados em cada PIE.
 		self.index, self.active, self.setup, self.visuals = 0, False, None, False
 		self.results, self.error = [], ""
 		self.started, self.deadline = time.time(), time.time() + 60.0
 		self.owned, self.entered = False, False
+		self.confirmed, self.observed = False, "nada lido"
 		# Sem isto, quem acompanha pelo arquivo leria o "done" da rodada anterior.
 		self.save("running")
 		self.handle = unreal.register_slate_post_tick_callback(self.tick)
@@ -75,7 +132,7 @@ class Driver:
 		director = unreal.GameplayStatics.get_actor_of_class(world, unreal.HMLabDirector)
 		if not director or not director.get_hud():
 			return False
-		full = CONFIGURATIONS[name][1]
+		full = self.configurations[name][1]
 		director.get_hud().set_mode(unreal.HMHUDMode.TECHNICAL if full else unreal.HMHUDMode.HIDDEN)
 		if self.visuals != full:
 			director.toggle_technical_visuals()
@@ -83,10 +140,29 @@ class Driver:
 		self.setup = name
 		return True
 
+	def confirm(self, world):
+		"""Lê no personagem o perfil e a máscara em vigor. Uma leitura certa basta: há testes que trocam o perfil no meio."""
+		# Antes disso o personagem ainda pode ser o do teste anterior.
+		if self.runner(world).get_progress() <= 0.0:
+			return
+		pawn = unreal.GameplayStatics.get_player_pawn(world, 0)
+		if not pawn:
+			return
+		_, _, profile, mask = self.configurations[self.plan[self.index][1]]
+		component = pawn.get_component_by_class(unreal.HMLocomotionComponent)
+		if not component:
+			self.observed = "sem componente de locomoção"
+			self.confirmed = not profile and mask == -1
+			return
+		current = component.get_profile()
+		name = str(current.get_editor_property("profile_name")) if current else ""
+		self.observed = "perfil %s, funcionalidades %d" % (name or "nenhum", component.get_feature_mask())
+		self.confirmed = (not profile or name == profile) and mask in (-1, component.get_feature_mask())
+
 	# --- Andamento ---
 
 	def save(self, state):
-		path = output_path("Reports", "Baseline", "benchmark_progress.json" if self.benchmark else "progress.json")
+		path = output_path("Reports", self.folder, "benchmark_progress.json" if self.benchmarks else "progress.json")
 		os.makedirs(os.path.dirname(path), exist_ok=True)
 		# O PID permite a quem acompanha distinguir "em andamento" de "o editor morreu". A troca é atômica: a leitura nunca pega meio arquivo.
 		with open(path + ".tmp", "w", encoding="utf-8") as file:
@@ -125,9 +201,12 @@ class Driver:
 			return
 		runner = self.runner(world)
 		if runner.is_running():
+			if self.active and not self.benchmarks and not self.confirmed:
+				self.confirm(world)
 			return
 		if self.active:
-			self.collect(runner)
+			if not self.collect(runner):
+				return
 			self.active = False
 			self.index += 1
 			self.save("running")
@@ -140,37 +219,48 @@ class Driver:
 		if not runner.configure_from_settings():
 			self.finish("perfis de entrada ou de esqueleto não carregaram")
 			return
-		if self.benchmark:
-			started = runner.start_benchmark(self.benchmark)
+		if self.benchmarks:
+			started = runner.start_benchmark(self.benchmarks[self.index])
 		else:
 			folder, name, test, run = self.plan[self.index]
 			if self.setup != name:
 				if not self.apply_setup(world, name):
-					self.finish("diretor do laboratório ou HUD ausente")
+					# O HUD nasce alguns quadros depois do personagem: só é falha se não aparecer dentro do prazo.
+					if time.time() > self.deadline:
+						self.finish("diretor do laboratório ou HUD ausente")
 					return
 			options = unreal.HMTestOptions()
-			options.set_editor_property("pawn_class", unreal.load_class(None, CONFIGURATIONS[name][0]))
+			pawn, _, profile, mask = self.configurations[name]
+			options.set_editor_property("pawn_class", unreal.load_class(None, pawn))
+			options.set_editor_property("locomotion_profile", profile or "None")
+			options.set_editor_property("feature_mask", mask)
 			options.set_editor_property("configuration", folder)
 			options.set_editor_property("telemetry_level", unreal.HMTelemetryLevel.ADVANCED)
 			options.set_editor_property("run_index", run)
 			options.set_editor_property("max_fps", 60.0)
-			options.set_editor_property("output_subfolder", SUBFOLDER)
+			options.set_editor_property("output_subfolder", "Reports/" + self.folder)
 			started = runner.start_test(test, options)
 		if not started:
 			self.finish("não iniciou: %s" % runner.get_last_result().get_editor_property("message"))
 			return
-		self.active = True
+		self.active, self.confirmed, self.observed = True, False, "nada lido"
 
 	def collect(self, runner):
+		"""Guarda o resultado. Falso se o teste mediu outra configuração, o que encerra o roteiro."""
 		result = runner.get_last_result()
 		entry = {"id": str(result.get_editor_property("id")), "execution": str(result.get_editor_property("execution")).split(".")[-1].split(":")[0],
 			"quality": str(result.get_editor_property("quality")).split(".")[-1].split(":")[0], "message": str(result.get_editor_property("message")),
 			"discarded": len(result.get_editor_property("discarded_attempts"))}
-		if self.benchmark:
+		if self.benchmarks:
 			entry["file"] = os.path.basename(runner.get_last_benchmark_file())
 		else:
 			entry["folder"], entry["run"] = self.plan[self.index][0], self.plan[self.index][3]
+			entry["locomotion"] = self.observed
 		self.results.append(entry)
+		if self.benchmarks or self.confirmed or entry["execution"] != "EXECUTED":
+			return True
+		self.finish("%s em %s mediu outra configuração: %s" % (entry["id"], entry["folder"], self.observed))
+		return False
 
 
 def check_ready():
@@ -191,14 +281,36 @@ def start(runs=3, plan=None):
 	return "%d testes na fila" % len(_state.plan)
 
 
-def make_arm(name, pawn, level, hud=False, draw=False):
+def start_phase2(runs=3, tests=None, configurations=None, warmup=True):
+	"""Argumentos: os de phase2_plan. Uma repetição com o mesmo número substitui a anterior em Reports/Phase2."""
+	global _state
+	plan = phase2_plan(runs, tests, configurations, warmup)
+	check_ready()
+	_state = Driver(plan, configurations=PHASE2, folder=PHASE2_FOLDER)
+	return "%d testes na fila" % len(plan)
+
+
+def make_arm(name, pawn, level, hud=False, draw=False, profile="", mask=-1):
 	arm = unreal.HMBenchmarkArm()
 	arm.set_editor_property("name", name)
 	arm.set_editor_property("pawn_class", unreal.load_class(None, pawn))
 	arm.set_editor_property("telemetry_level", level)
 	arm.set_editor_property("hud", hud)
 	arm.set_editor_property("debug_draw", draw)
+	arm.set_editor_property("locomotion_profile", profile or "None")
+	arm.set_editor_property("feature_mask", mask)
 	return arm
+
+
+def make_benchmark(name, arms, blocks, frames, seed, characters=1):
+	options = unreal.HMBenchmarkOptions()
+	options.set_editor_property("arms", arms)
+	options.set_editor_property("blocks", blocks)
+	options.set_editor_property("frames_per_arm", frames)
+	options.set_editor_property("seed", seed)
+	options.set_editor_property("name", name)
+	options.set_editor_property("characters", characters)
+	return options
 
 
 def start_benchmark(blocks=24, frames=90, seed=1, name="overhead", arms=None):
@@ -206,19 +318,36 @@ def start_benchmark(blocks=24, frames=90, seed=1, name="overhead", arms=None):
 	global _state
 	check_ready()
 	levels = unreal.HMTelemetryLevel
-	options = unreal.HMBenchmarkOptions()
-	options.set_editor_property("arms", arms or [
+	arms = arms or [
 		make_arm("A_Original", ORIGINAL, levels.OFF),
-		make_arm("B_TelemetryOff", DERIVED, levels.OFF),
-		make_arm("C_Basic", DERIVED, levels.BASIC),
-		make_arm("C_Advanced", DERIVED, levels.ADVANCED),
-		make_arm("C_AdvancedHUD", DERIVED, levels.ADVANCED, hud=True)])
-	options.set_editor_property("blocks", blocks)
-	options.set_editor_property("frames_per_arm", frames)
-	options.set_editor_property("seed", seed)
-	options.set_editor_property("name", name)
-	_state = Driver([name], options)
+		make_arm("B_TelemetryOff", DERIVED, levels.OFF, profile="Original", mask=0),
+		make_arm("C_Basic", DERIVED, levels.BASIC, profile="Original", mask=0),
+		make_arm("C_Advanced", DERIVED, levels.ADVANCED, profile="Original", mask=0),
+		make_arm("C_AdvancedHUD", DERIVED, levels.ADVANCED, hud=True, profile="Original", mask=0)]
+	_state = Driver([name], [make_benchmark(name, arms, blocks, frames, seed)])
 	return "benchmark %s na fila" % name
+
+
+def start_phase2_benchmark(characters=(1, 5, 10), configurations=None, blocks=24, frames=90, seed=1):
+	"""Custo por quadro de cada configuração, com telemetria desligada, um benchmark para cada total de personagens em cena.
+
+	O custo de um personagem a mais é a inclinação entre os totais: o do quadro com um só inclui a cena e o editor.
+	"""
+	global _state
+	names = select(configurations, PHASE2, "configurações")
+	totals = [characters] if isinstance(characters, int) else [int(total) for total in characters]
+	if not totals or min(totals) < 1 or max(totals) > 25:
+		raise ValueError("personagens: de 1 a 25")
+	check_ready()
+	benchmarks = []
+	for total in totals:
+		arms = []
+		for name in names:
+			pawn, hud, profile, mask = PHASE2[name]
+			arms.append(make_arm(name, pawn, unreal.HMTelemetryLevel.OFF, hud=hud, profile=profile, mask=mask))
+		benchmarks.append(make_benchmark("phase2_%02d" % total, arms, blocks, frames, seed, total))
+	_state = Driver(["%d personagens" % total for total in totals], benchmarks, configurations=PHASE2, folder=PHASE2_FOLDER)
+	return "%d benchmarks na fila" % len(benchmarks)
 
 
 def stop():

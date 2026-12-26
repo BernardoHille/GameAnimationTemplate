@@ -1,5 +1,5 @@
 # Copyright (c) 2026 BernardoHille. Todos os direitos reservados.
-"""Testes de hm_report.py com arquivos sintéticos em pasta temporária: python test_hm_report.py"""
+"""Testes de hm_report.py e do roteiro run_baseline.py, com arquivos sintéticos em pasta temporária: python test_hm_report.py"""
 
 from __future__ import annotations
 
@@ -12,10 +12,12 @@ import random
 import re
 import sys
 import tempfile
+import types
 import unittest
 import xml.etree.ElementTree as ElementTree
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -400,7 +402,7 @@ class SuiteTest(ReportTestCase):
 		write_json(folder / "HM_006_run1.json", make_result("HM_006", run=1, quality="Approved"))
 		(folder / "HM_007_run0.json").write_text("{", encoding="utf-8")
 		markdown, page = self.report("suite", "A_Original", stem="suite_A_Original")
-		self.assertIn("26 testes sem resultado nesta pasta", markdown)
+		self.assertIn("46 testes sem resultado nesta pasta", markdown)
 		self.assertIn("arquivos ignorados por não serem resultados válidos: HM_007_run0.json", markdown)
 		row = next(line for line in markdown.splitlines() if line.startswith("| HM_001 "))
 		self.assertIn("| 3 | Executado | Aprovado |", row)
@@ -485,7 +487,7 @@ class CompareTest(ReportTestCase):
 		self.assertIn("| B | 0 | Sem resultado | indisponível |", markdown)
 		self.assertIn("B: indisponível</text>", page)
 
-	def test_trinta_testes_em_cinco_configuracoes(self):
+	def test_todos_os_testes_em_cinco_configuracoes(self):
 		names = ["Config_%d" % index for index in range(5)]
 		for index, name in enumerate(names):
 			write_suite(self.root / "Reports" / name, slide=5.0 + 30.0 * index, configuration=name, tests=hm.EXPECTED_TEST_IDS,
@@ -539,6 +541,294 @@ class CompareTest(ReportTestCase):
 		write_suite(self.root / "Reports" / "A")
 		self.assertEqual(self.run_tool("compare", "A")[0], 1)
 		self.assertEqual(self.run_tool("compare", "A", "Z")[0], 1)
+
+
+def body_columns(count, step=1.0 / 60.0, **changes):
+	"""Quadros de um personagem parado e de pé. Cada mudança é uma coluna: valor fixo ou função do índice do quadro."""
+	base = {"dt_s": step, "valid": 1.0, "on_ground": 1.0, "speed_h": 0.0, "root_x": 0.0, "root_y": 0.0, "root_z": 0.0, "root_yaw": 0.0,
+		"pelvis_x": 0.0, "pelvis_y": 0.0, "pelvis_z": 92.0}
+	for side, y in (("l", -10.0), ("r", 10.0)):
+		for name, z in (("foot", 9.0), ("ball", 2.0), ("hand", 90.0)):
+			base.update({"%s_%s_x" % (name, side): 0.0, "%s_%s_y" % (name, side): y, "%s_%s_z" % (name, side): z})
+		base.update({"contact_" + side: 1.0, "in_contact_" + side: 1.0, "slide_" + side: 0.0, "sole_height_" + side: 0.0,
+			"stance_time_" + side: lambda index: index * step, "stance_path_" + side: 0.0})
+	base.update(changes)
+	return {name: [value(index) if callable(value) else value for index in range(count)] for name, value in base.items()}
+
+
+def body_session(count=60, step=1.0 / 60.0, start=None, drop=(), **changes):
+	columns = {name: values for name, values in body_columns(count, step, **changes).items() if name not in drop}
+	events = [] if start is None else [hm.Event(start, "InputStart", "")]
+	return hm.Session(Path("."), {}, [index * step for index in range(count)], columns, {}, events, {}, [])
+
+
+class FrameMeasureTest(unittest.TestCase):
+	def test_deslizamento_elevado_nao_depende_da_cadencia(self):
+		for rate in (30, 60, 120):
+			session = body_session(rate, 1.0 / rate, slide_l=60.0, slide_r=20.0)
+			self.assertAlmostEqual(hm.severe_slide(session), 60.0, places=6)
+
+	def test_deslizamento_elevado_exige_contato_e_apoio(self):
+		self.assertAlmostEqual(hm.severe_slide(body_session(60, slide_l=30.0)), 30.0)
+		self.assertEqual(hm.severe_slide(body_session(60, slide_l=29.9)), 0.0)
+		self.assertEqual(hm.severe_slide(body_session(60, slide_l=60.0, contact_l=0.79)), 0.0)
+		self.assertEqual(hm.severe_slide(body_session(60, slide_l=60.0, in_contact_l=0.0)), 0.0)
+		self.assertEqual(hm.severe_slide(body_session(60, slide_l=60.0, on_ground=0.0)), 0.0)
+		self.assertAlmostEqual(hm.severe_slide(body_session(60, slide_l=60.0, dt_s=None)), 60.0)
+
+	def test_sem_dado_e_indisponivel_e_nao_zero(self):
+		for name in ("on_ground", "contact_l"):
+			self.assertIsNone(hm.severe_slide(body_session(drop=(name, "contact_r"))), name)
+		empty = body_session(drop=[name + side for name in ("sole_height_", "stance_time_", "in_contact_") for side in "lr"] + ["pelvis_z"])
+		for measure in (hm.severe_slide, hm.mean_stance_path, hm.low_sole_travel, hm.floating_percent, hm.max_penetration, hm.min_pelvis_height, hm.pose_response):
+			self.assertIsNone(measure(empty), measure.__name__)
+
+	def test_quadro_invalido_nao_conta(self):
+		session = body_session(60, valid=lambda index: 0.0 if index < 30 else 1.0, slide_l=60.0, sole_height_r=lambda index: -9.0 if index < 30 else -1.0,
+			pelvis_z=lambda index: 5.0 if index < 30 else 80.0)
+		self.assertAlmostEqual(hm.severe_slide(session), 30.0)
+		self.assertAlmostEqual(hm.max_penetration(session), 1.0)
+		self.assertAlmostEqual(hm.min_pelvis_height(session), 80.0)
+
+	def test_caminho_por_apoio(self):
+		"""Três apoios do pé esquerdo: 2 e 6 cm separados pelo ar, e um de 4 que começa sem quadro no ar entre eles."""
+		times = [0.1, 0.2, None, 0.1, 0.2, 0.3, 0.05, 0.1]
+		paths = [1.0, 2.0, None, 3.0, 5.0, 6.0, 1.0, 4.0]
+		session = body_session(8, stance_time_l=times.__getitem__, stance_path_l=paths.__getitem__, stance_path_r=1.5)
+		self.assertEqual(hm.stance_paths(session, "l"), [2.0, 6.0, 4.0])
+		self.assertEqual(hm.stance_paths(session, "r"), [1.5])
+		self.assertAlmostEqual(hm.mean_stance_path(session), 4.0)
+
+	def test_arrasto_rente_ignora_a_curva_mas_nao_a_altura(self):
+		moving = {"ball_l_x": float, "contact_l": 0.0, "in_contact_l": 0.0}
+		self.assertAlmostEqual(hm.low_sole_travel(body_session(61, sole_height_l=1.9, **moving)), 60.0)
+		self.assertEqual(hm.low_sole_travel(body_session(61, sole_height_l=2.0, **moving)), 0.0)
+		teleport = body_session(61, ball_l_x=lambda index: 500.0 if index > 30 else 0.0)
+		self.assertEqual(hm.low_sole_travel(teleport), 0.0)
+
+	def test_flutuacao_e_sobre_todos_os_quadros_dos_dois_pes(self):
+		session = body_session(100, sole_height_l=lambda index: 3.5 if index < 20 else 0.0, sole_height_r=8.0, contact_r=0.2)
+		self.assertAlmostEqual(hm.floating_percent(session), 10.0)
+
+	def test_penetracao_so_com_o_pe_apoiado(self):
+		session = body_session(10, sole_height_l=lambda index: -1.25 if index == 5 else 0.5, sole_height_r=-6.0, in_contact_r=0.0)
+		self.assertAlmostEqual(hm.max_penetration(session), 1.25)
+		self.assertEqual(hm.max_penetration(body_session(10, sole_height_l=0.4, sole_height_r=0.4)), 0.0)
+
+	def test_resposta_da_pose(self):
+		"""A mão começa a subir a 60 cm/s, 0,1 s depois da entrada: passa de 2 cm no terceiro quadro seguinte."""
+		moves = {"hand_l_z": lambda index: 90.0 + max(0, index - 36)}
+		self.assertAlmostEqual(hm.pose_response(body_session(60, start=0.5, **moves)), 0.15, places=6)
+		self.assertIsNone(hm.pose_response(body_session(60, **moves)))
+		self.assertIsNone(hm.pose_response(body_session(60, start=0.5, speed_h=300.0, **moves)))
+
+	def test_corpo_levado_pela_capsula_nao_e_resposta(self):
+		carried = {name + "_x": lambda index: 5.0 * max(0, index - 30) for name in ("root", "pelvis") + hm.POSE_POINTS}
+		self.assertIsNone(hm.pose_response(body_session(60, start=0.5, **carried)))
+		spin = {"root_yaw": lambda index: 3.0 * index}
+		for name, y in (("hand_l", -10.0), ("hand_r", 10.0), ("foot_l", -10.0), ("foot_r", 10.0)):
+			spin[name + "_x"] = lambda index, y=y: -y * math.sin(math.radians(3.0 * index))
+			spin[name + "_y"] = lambda index, y=y: y * math.cos(math.radians(3.0 * index))
+		self.assertIsNone(hm.pose_response(body_session(60, start=0.5, **spin)))
+
+	def test_movimento_de_repouso_e_descontado(self):
+		idle = {"hand_r_x": lambda index: 0.2 * index}
+		self.assertIsNone(hm.pose_response(body_session(120, start=0.5, **idle)))
+		moves = dict(idle, foot_l_x=lambda index: 3.0 * max(0, index - 33))
+		self.assertAlmostEqual(hm.pose_response(body_session(120, start=0.5, **moves)), 4.0 / 60.0, places=6)
+
+	def test_reducao(self):
+		self.assertAlmostEqual(hm.reduction(50.0, 20.0), 60.0)
+		self.assertAlmostEqual(hm.reduction(50.0, 75.0), -50.0)
+		self.assertIsNone(hm.reduction(0.0, 5.0))
+		self.assertIsNone(hm.reduction(None, 5.0))
+
+
+class Phase2Test(ReportTestCase):
+	PROFILES = {"A_Original": {}, "B_Disabled": {"locomotionProfile": "Original", "locomotionPassthrough": True, "featureMask": 0},
+		"C_Realistic": {"locomotionProfile": "Realistic", "locomotionPassthrough": False, "featureMask": 2147483647,
+			"declaredSpeeds": {"walk": 165, "run": 375, "sprint": 585}}}
+
+	def write_run(self, configuration, test_id, run, slide=60.0, delay=6, session=True, **fields):
+		"""slide: cm/s do pé esquerdo durante 1 s, ou seja, cm de deslizamento elevado. delay: quadros até a mão reagir."""
+		summary = make_summary(slide)
+		summary["sessionId"] = name = "%s_%s_%d" % (configuration, test_id, run)
+		data = make_result(test_id, run, configuration, summary=summary, evidence=LOCAL_PATH + "/HumanMotion/Sessions/" + name)
+		data.update(dict(self.PROFILES.get(configuration, {}), **fields))
+		write_json(self.root / "Reports" / "Phase2" / configuration / ("%s_run%d.json" % (test_id, run)), data)
+		if session:
+			columns = body_columns(90, slide_l=lambda index: slide if index >= 30 else 0.0, hand_l_z=lambda index: 90.0 + 5.0 * max(0, index - 30 - delay))
+			columns["time_s"] = [index / 60.0 for index in range(90)]
+			write_rows(self.root / "Sessions" / name / "frames.csv", list(columns), list(zip(*columns.values())))
+			write_rows(self.root / "Sessions" / name / "events.csv", ["time_s", "name", "detail"], [["0.5", "InputStart", "Correr"], ["1.2", "InputRelease", ""]])
+
+	def write_configuration(self, configuration, tests=("HM_010", "HM_023", "HM_029"), runs=3, slide=60.0, jitter=1.0, **fields):
+		for test_id in tests:
+			for run in range(1, runs + 1):
+				self.write_run(configuration, test_id, run, slide + jitter * run, **fields)
+
+	def phase2(self, *arguments):
+		markdown, _ = self.report("phase2", *arguments, stem="phase2_Phase2")
+		text = (self.root / "Reports" / "phase2_Phase2.json").read_text(encoding="utf-8")
+		self.assertNotIn("alguem", text)
+		self.assertNotRegex(text, r"NaN|Infinity")
+		return markdown, json.loads(text)
+
+	def metric(self, data, test_id, configuration, key):
+		test = next(item for item in data["tests"] if item["id"] == test_id)
+		return test["configurations"][configuration]["metrics"][key]
+
+	def goal(self, data, test_id, metric="slide_severe"):
+		return next(item for item in data["goals"] if item["metric"] == metric and (metric != "slide_severe" or item["test"] == test_id))
+
+	def test_metas_com_execucoes_suficientes(self):
+		self.write_configuration("A_Original")
+		self.write_configuration("B_Disabled")
+		self.write_configuration("C_Realistic", slide=33.0)
+		(self.root / "Reports" / "Phase2" / "Aquecimento_A_Original").mkdir()
+		self.write_run("Aquecimento_A_Original", "HM_003", 0)
+		markdown, data = self.phase2()
+		self.assertEqual([item["name"] for item in data["configurations"]], ["A_Original", "B_Disabled", "C_Realistic"])
+		severe = self.metric(data, "HM_010", "C_Realistic", "slide_severe")
+		self.assertEqual([round(value, 3) for value in severe["values"]], [34.0, 35.0, 36.0])
+		self.assertAlmostEqual(self.metric(data, "HM_010", "A_Original", "slide_severe")["median"], 62.0, places=3)
+		self.assertAlmostEqual(severe["reductionPercent"], 100.0 * 27.0 / 62.0, places=3)
+		self.assertEqual((severe["verdict"], severe["effect"]), (hm.ABOVE, "melhora"))
+		self.assertTrue(self.goal(data, "HM_010")["reached"])
+		response = self.goal(data, "", "pose_response")
+		self.assertEqual((response["reached"], response["reading"]), (False, "sem conclusão: 47 testes sem comparação válida"))
+		self.assertIn("| C_Realistic | HM_010 | Deslizamento elevado acumulado (cm) | redução de 40%% | 62,0 | 35,0 | +44%% | %s |" % hm.REACHED, markdown)
+		self.assertIn("62,0 (61,0 a 63,0)", markdown)
+		self.assertIn("| Realistic | todas | 165 / 375 / 585 |", markdown)
+		self.assertIn("| Original | nenhuma |", markdown)
+		self.assertIn("Nenhuma diferença acima da variação", markdown)
+		self.assertNotIn("Aquecimento", markdown)
+		self.assertEqual([item["name"] for item in data["configurations"] if item["neutral"]], ["B_Disabled"])
+		# Só três dos cinquenta testes têm resultado: o conjunto não autoriza conclusão geral.
+		self.assertFalse(data["complete"])
+		self.assertIn("a coleta está incompleta", markdown)
+
+	def test_meta_da_resposta_exige_todos_os_testes(self):
+		chosen = ("HM_010", "HM_023", "HM_029")
+		self.write_configuration("A_Original")
+		self.write_configuration("C_Realistic")
+		_, data = self.phase2("--tests", *chosen)
+		self.assertEqual((data["complete"], self.goal(data, "", "pose_response")["reached"]), (True, True))
+		for path in (self.root / "Reports" / "Phase2" / "C_Realistic").glob("HM_029_*.json"):
+			path.unlink()
+		_, data = self.phase2("--tests", *chosen)
+		response = self.goal(data, "", "pose_response")
+		self.assertEqual((response["reached"], response["reading"]), (False, "sem conclusão: 1 teste sem comparação válida"))
+		for run in range(1, 4):
+			self.write_run("C_Realistic", "HM_029", run)
+			(self.root / "Sessions" / ("C_Realistic_HM_029_%d" % run) / "frames.csv").unlink()
+		_, data = self.phase2("--tests", *chosen)
+		self.assertEqual((data["complete"], self.goal(data, "", "pose_response")["reached"]), (True, False))
+
+	def test_execucoes_que_faltam_nunca_viram_melhora(self):
+		self.write_configuration("A_Original")
+		self.write_configuration("C_Realistic", runs=2, slide=1.0)
+		markdown, data = self.phase2()
+		self.assertNotIn("possível melhora", markdown)
+		self.assertNotIn(hm.REACHED, markdown)
+		self.assertIn("HM_010 (2 de 3)", markdown.replace("\\", ""))
+		self.assertEqual(self.metric(data, "HM_010", "C_Realistic", "slide_severe")["verdict"], hm.TOO_FEW)
+		self.assertFalse(any(item["reached"] for item in data["goals"]))
+		self.assertFalse(data["complete"])
+
+	def test_exigir_mais_execucoes(self):
+		self.write_configuration("A_Original", tests=("HM_010",))
+		self.write_configuration("C_Realistic", tests=("HM_010",), slide=1.0)
+		markdown, data = self.phase2("--runs", 5, "--tests", "HM_010")
+		self.assertEqual(self.metric(data, "HM_010", "C_Realistic", "slide_severe")["verdict"], hm.MISSING_RUNS)
+		self.assertNotIn("possível melhora", markdown)
+		_, data = self.phase2("--runs", 1, "--tests", "HM_010")
+		self.assertEqual((data["requiredRuns"], data["complete"]), (3, True))
+
+	def test_uma_medida_sem_sessao_fica_indisponivel(self):
+		"""O arquivo de quadros de uma execução sumiu: as medidas dela não viram zero e a comparação perde a conclusão."""
+		self.write_configuration("A_Original", tests=("HM_010",))
+		self.write_configuration("C_Realistic", tests=("HM_010",), slide=1.0, runs=2)
+		self.write_run("C_Realistic", "HM_010", 3, 4.0, session=False)
+		markdown, data = self.phase2("--tests", "HM_010")
+		severe = self.metric(data, "HM_010", "C_Realistic", "slide_severe")
+		self.assertEqual((len(severe["values"]), severe["verdict"]), (2, hm.TOO_FEW))
+		self.assertIsNone(data["tests"][0]["configurations"]["C_Realistic"]["runs"][2]["metrics"]["slide_severe"])
+		self.assertIn("pasta da sessão indisponível", markdown)
+		self.assertEqual(self.metric(data, "HM_010", "C_Realistic", "slide_p95_worst")["effect"], "melhora")
+
+	def test_dentro_da_variacao_nao_alcanca_a_meta(self):
+		for run, slide in enumerate((40.0, 100.0, 160.0), start=1):
+			self.write_run("A_Original", "HM_010", run, slide)
+			self.write_run("C_Realistic", "HM_010", run, slide / 2.0)
+		_, data = self.phase2("--tests", "HM_010")
+		goal = self.goal(data, "HM_010")
+		self.assertAlmostEqual(goal["reductionPercent"], 50.0, places=3)
+		self.assertEqual((goal["reached"], goal["reading"]), (False, "sem conclusão: %s" % hm.WITHIN))
+
+	def test_reducao_menor_que_a_meta_e_resposta_mais_lenta(self):
+		self.write_configuration("A_Original")
+		self.write_configuration("C_Realistic", slide=42.0, delay=12)
+		markdown, data = self.phase2("--tests", "HM_010", "HM_023", "HM_029")
+		self.assertEqual(self.goal(data, "HM_010")["reading"], hm.NOT_REACHED)
+		response = self.goal(data, "", "pose_response")
+		self.assertAlmostEqual(response["increase"], 0.1, places=6)
+		self.assertEqual((response["reached"], response["reading"]), (False, hm.NOT_REACHED))
+		self.assertIn("possível regressão", markdown)
+
+	def test_teste_que_o_original_nao_suporta(self):
+		self.write_configuration("A_Original", tests=("HM_010",))
+		for run in range(1, 4):
+			self.write_run("A_Original", "HM_046", run, session=False, execution="Unsupported", quality="NotEvaluated")
+		self.write_configuration("C_Realistic", tests=("HM_010", "HM_046"), slide=20.0)
+		markdown, data = self.phase2("--tests", "HM_010", "HM_046")
+		self.assertTrue(data["complete"])
+		self.assertNotIn("execuções que faltam", markdown)
+		severe = self.metric(data, "HM_046", "C_Realistic", "slide_severe")
+		self.assertEqual((severe["verdict"], severe["reductionPercent"]), (hm.NA, None))
+		self.assertIsNone(self.metric(data, "HM_046", "A_Original", "slide_severe")["median"])
+
+	def test_b_diferente_de_a_e_apontado(self):
+		self.write_configuration("A_Original", tests=("HM_010",))
+		self.write_configuration("B_Disabled", tests=("HM_010",), slide=90.0)
+		markdown, _ = self.phase2("--tests", "HM_010")
+		section = markdown.split("## Neutralidade")[1].split("## Visão geral")[0]
+		self.assertIn("| HM_010 | Deslizamento elevado acumulado (cm) | 62,0 | 92,0 | +30,0 | 2,0 |", section)
+
+	def test_perfis_misturados_em_uma_configuracao(self):
+		self.write_configuration("A_Original", tests=("HM_010",))
+		self.write_configuration("C_Realistic", tests=("HM_010",), slide=20.0)
+		self.write_run("C_Realistic", "HM_010", 2, 22.0, locomotionProfile="Responsive")
+		markdown, data = self.phase2("--tests", "HM_010")
+		self.assertIn("perfil de locomoção varia entre as execuções desta pasta", markdown)
+		self.assertEqual(self.metric(data, "HM_010", "C_Realistic", "slide_severe")["verdict"], hm.NOT_COMPARABLE)
+		self.assertFalse(any(item["reached"] for item in data["goals"]))
+
+	def test_percurso_fixo_em_outro_tempo_e_avisado(self):
+		self.write_configuration("A_Original", tests=("HM_022",))
+		self.write_configuration("C_Realistic", tests=("HM_022",), paces=[{"label": "Correr", "declaredSpeed": 375, "duration": 4.0}])
+		markdown, _ = self.phase2("--tests", "HM_022")
+		self.assertIn("levou outro tempo no mesmo percurso em HM", markdown)
+
+	def test_falhas_e_escolha_de_configuracoes(self):
+		self.write_configuration("A_Original", tests=("HM_010",))
+		self.write_configuration("C_Realistic", tests=("HM_010",), quality="FunctionalFailure",
+			checks=[{"name": "Velocidade estável", "functional": True, "passed": False, "skipped": False, "expected": "375", "observed": "120"}])
+		self.write_configuration("D_Responsive", tests=("HM_010",))
+		markdown, data = self.phase2("--tests", "HM_010", "--configurations", "D_Responsive", "C_Realistic")
+		self.assertEqual([item["name"] for item in data["configurations"]], ["A_Original", "D_Responsive", "C_Realistic"])
+		self.assertIn("| HM_010 | C_Realistic | Falha funcional | Velocidade estável (3 de 3) |", markdown)
+		self.assertEqual(data["tests"][0]["configurations"]["C_Realistic"]["runs"][0]["failures"], [{"name": "Velocidade estável", "functional": True}])
+
+	def test_entradas_invalidas(self):
+		self.assertEqual(self.run_tool("phase2")[0], 1)
+		self.write_configuration("A_Original", tests=("HM_010",))
+		self.assertEqual(self.run_tool("phase2")[0], 1)
+		self.write_configuration("C_Realistic", tests=("HM_010",))
+		self.assertEqual(self.run_tool("phase2", "--reference", "Z")[0], 1)
+		self.assertEqual(self.run_tool("phase2", "--configurations", "Z")[0], 1)
+		self.assertEqual(self.run_tool("phase2", "--tests", "HM_011")[0], 1)
+		self.assertEqual(self.run_tool("phase2")[0], 0)
 
 
 class BenchmarkTest(ReportTestCase):
@@ -602,6 +892,18 @@ class BenchmarkTest(ReportTestCase):
 		markdown, _ = self.report("benchmark", "avisos.csv", stem="benchmark_avisos")
 		self.assertIn("registrado durante a medição: B", markdown)
 
+	def test_perfis_diferentes_nao_sao_controle(self):
+		path = self.root / "Benchmarks" / "perfis.csv"
+		write_benchmark(path)
+		info = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+		info["characters"] = 5
+		info["arms"][1].update(locomotionProfile="Realistic", featureMask=2047)
+		write_json(path.with_suffix(".json"), info)
+		markdown, _ = self.report("benchmark", "perfis.csv", stem="benchmark_perfis")
+		self.assertNotIn("Controle: configurações idênticas", markdown)
+		self.assertIn("| Personagens em cena | 5 |", markdown)
+		self.assertIn("| Realistic | 2047 |", markdown)
+
 	def test_poucos_blocos_e_sem_sidecar(self):
 		path = self.root / "Benchmarks" / "curto.csv"
 		write_benchmark(path, blocks=4, sidecar=False)
@@ -627,6 +929,117 @@ class BenchmarkTest(ReportTestCase):
 		write_rows(path, BENCHMARK_HEADER, [])
 		self.assertEqual(self.run_tool("benchmark", path)[0], 1)
 		self.assertEqual(self.run_tool("benchmark", "nada.csv")[0], 1)
+
+
+class FakeRunner:
+	"""Executor que termina cada teste no segundo quadro."""
+	def __init__(self, execution="EXECUTED"):
+		self.execution, self.frames, self.started = execution, 0, []
+
+	def configure_from_settings(self):
+		return True
+
+	def start_test(self, test, options):
+		self.frames = 2
+		self.started.append((test, {call.args[0]: call.args[1] for call in options.set_editor_property.call_args_list}))
+		return True
+
+	def is_running(self):
+		self.frames -= 1
+		return self.frames >= 0
+
+	def get_progress(self):
+		return 0.5
+
+	def get_last_result(self):
+		values = {"id": self.started[-1][0], "execution": "<HMExecutionStatus.%s: 1>" % self.execution, "quality": "<HMQualityStatus.APPROVED: 1>",
+			"message": "", "discarded_attempts": []}
+		return mock.Mock(get_editor_property=values.__getitem__)
+
+
+class EditorScriptTest(ReportTestCase):
+	"""run_baseline.py com um módulo unreal de mentira: um erro no roteiro só apareceria depois de horas de coleta."""
+	def load(self):
+		unreal = mock.MagicMock()
+		unreal.Paths.convert_relative_path_to_full.return_value = str(self.root.parent)
+		unreal.HMTestOptions.side_effect = mock.MagicMock
+		path = Path(__file__).resolve().parents[1] / "Unreal" / "run_baseline.py"
+		module = types.ModuleType("run_baseline")
+		with mock.patch.dict(sys.modules, {"unreal": unreal}):
+			exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
+		module.check_ready = lambda: None
+		return module, unreal
+
+	def drive(self, runner, profile, mask, *arguments, **options):
+		"""Toca o roteiro até o fim e devolve o andamento gravado."""
+		module, unreal = self.load()
+		unreal.get_world_subsystem.return_value = runner
+		component = unreal.GameplayStatics.get_player_pawn.return_value.get_component_by_class
+		if profile is None:
+			component.return_value = None
+		else:
+			component.return_value.get_profile.return_value.get_editor_property.return_value = profile
+			component.return_value.get_feature_mask.return_value = mask
+		module.start_phase2(*arguments, **options)
+		for _ in range(50):
+			if module._state is None:
+				break
+			module._state.tick(0.0)
+		self.assertIsNone(module._state, "o roteiro não terminou")
+		self.assertFalse((self.root / "Reports" / "Baseline").exists())
+		return json.loads((self.root / "Reports" / "Phase2" / "progress.json").read_text(encoding="utf-8"))
+
+	def test_plano_da_fase_2(self):
+		module, _ = self.load()
+		plan = module.phase2_plan()
+		names = list(module.PHASE2)
+		self.assertEqual(names, ["A_Original", "B_Disabled", "C_Realistic", "D_Responsive"])
+		self.assertEqual(len(plan), 2 * 4 + 3 * 50 * 4)
+		measured = [entry for entry in plan if not entry[0].startswith("Aquecimento_")]
+		self.assertEqual([entry[0] for entry in measured[:4]], names)
+		self.assertEqual([entry[0] for entry in measured[200:204]], names[::-1])
+		self.assertEqual(len(set(measured)), 600)
+		self.assertEqual(module.phase2_plan([4], "HM_010", ["C_Realistic"], warmup=False), [("C_Realistic", "C_Realistic", "HM_010", 4)])
+		for wrong in ({"tests": ["HM_051"]}, {"tests": []}, {"configurations": ["C"]}, {"runs": 0}, {"runs": [0]}):
+			self.assertRaises(ValueError, module.phase2_plan, **wrong)
+
+	def test_plano_da_baseline_nao_mudou(self):
+		module, _ = self.load()
+		plan = module.default_plan()
+		self.assertEqual(len(plan), 3 * 3 + 3 * (30 + 10 + 30))
+		self.assertEqual({entry[2] for entry in plan}, set(module.BASELINE_TESTS))
+		self.assertEqual(list(module.CONFIGURATIONS), ["A_Original", "B_TelemetryOff", "C_TelemetryOn"])
+
+	def test_perfil_confirmado_no_personagem(self):
+		runner = FakeRunner()
+		progress = self.drive(runner, "Realistic", 2047, 2, ["HM_010", "HM_049"], ["C_Realistic"], warmup=False)
+		self.assertEqual((progress["state"], progress["done"], progress["error"]), ("done", 4, ""))
+		self.assertEqual([entry["run"] for entry in progress["results"]], [1, 1, 2, 2])
+		self.assertEqual(progress["results"][0]["locomotion"], "perfil Realistic, funcionalidades 2047")
+		self.assertEqual({name: runner.started[0][1][name] for name in ("locomotion_profile", "feature_mask", "output_subfolder")},
+			{"locomotion_profile": "Realistic", "feature_mask": -1, "output_subfolder": "Reports/Phase2"})
+
+	def test_perfil_ou_mascara_errados_encerram_o_roteiro(self):
+		for configuration, profile, mask in (("C_Realistic", "Original", 2047), ("B_Disabled", "Original", 2047), ("D_Responsive", None, 0)):
+			progress = self.drive(FakeRunner(), profile, mask, 1, ["HM_010"], [configuration], warmup=False)
+			self.assertEqual(progress["state"], "failed", configuration)
+			self.assertIn("mediu outra configuração", progress["error"])
+
+	def test_original_nao_precisa_de_componente(self):
+		self.assertEqual(self.drive(FakeRunner(), None, 0, 1, ["HM_010"], ["A_Original"], warmup=False)["state"], "done")
+		progress = self.drive(FakeRunner("UNSUPPORTED"), None, 0, 1, ["HM_046"], ["A_Original"], warmup=False)
+		self.assertEqual((progress["state"], progress["results"][0]["execution"]), ("done", "UNSUPPORTED"))
+
+	def test_benchmark_por_total_de_personagens(self):
+		module, unreal = self.load()
+		unreal.HMBenchmarkOptions.side_effect = mock.MagicMock
+		module.start_phase2_benchmark()
+		written = [{call.args[0]: call.args[1] for call in options.set_editor_property.call_args_list} for options in module._state.benchmarks]
+		self.assertEqual([options["characters"] for options in written], [1, 5, 10])
+		self.assertEqual([len(options["arms"]) for options in written], [4, 4, 4])
+		self.assertEqual(len({options["name"] for options in written}), 3)
+		self.assertTrue((self.root / "Reports" / "Phase2" / "benchmark_progress.json").is_file())
+		self.assertRaises(ValueError, module.start_phase2_benchmark, 26)
 
 
 class JournalTest(ReportTestCase):
