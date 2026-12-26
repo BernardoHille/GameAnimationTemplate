@@ -2,7 +2,9 @@
 
 #include "Debug/SHMDebugHUD.h"
 
+#include "BodyControl/HMBodyControlComponent.h"
 #include "Debug/HMDebugDrawComponent.h"
+#include "Locomotion/HMLocomotionComponent.h"
 #include "Rendering/DrawElements.h"
 #include "Styling/CoreStyle.h"
 #include "Telemetry/HMCharacterTelemetryComponent.h"
@@ -22,6 +24,10 @@ namespace HumanMotion::DebugHUDPrivate
 	constexpr float ScreenMargin = 16.0f;
 	constexpr float PanelWidth = 330.0f;
 	constexpr float PanelPadding = 14.0f;
+	/** Espaço entre painéis vizinhos. */
+	constexpr float PanelGap = 8.0f;
+	/** Acima da borda inferior, onde os jogos costumam ter a própria interface. */
+	constexpr float NoticeMargin = 56.0f;
 	/** Avanço da fonte monoespaçada no tamanho usado para valores; define a largura das colunas. */
 	constexpr float CharWidth = 7.25f;
 	constexpr float FootColumnWidth = 92.0f;
@@ -46,6 +52,14 @@ namespace HumanMotion::DebugHUDPrivate
 			.Text(FText::FromString(Text))
 			.Font(LabelFont())
 			.ColorAndOpacity(FSlateColor(MutedColor()));
+	}
+
+	/** Título de uma coluna de números, alinhado com eles. */
+	TSharedRef<SWidget> MakeColumnHeading(const TCHAR* Text)
+	{
+		const TSharedRef<STextBlock> Heading = MakeLabel(Text);
+		Heading->SetJustification(ETextJustify::Right);
+		return Heading;
 	}
 
 	/** Vírgula decimal, como no resto da interface; os arquivos exportados usam ponto. */
@@ -118,6 +132,76 @@ namespace HumanMotion::DebugHUDPrivate
 		case EHMLocomotionType::Unknown:
 		default:
 			return Dash;
+		}
+	}
+
+	const TCHAR* DescribeGait(EHMGait Gait)
+	{
+		switch (Gait)
+		{
+		case EHMGait::Walk:
+			return TEXT("andar");
+		case EHMGait::Run:
+			return TEXT("correr");
+		case EHMGait::Sprint:
+			return TEXT("sprint");
+		default:
+			return Dash;
+		}
+	}
+
+	const TCHAR* DescribeRegion(EHMBodyRegion Region)
+	{
+		switch (Region)
+		{
+		case EHMBodyRegion::Root:
+			return TEXT("raiz");
+		case EHMBodyRegion::Pelvis:
+			return TEXT("pelve");
+		case EHMBodyRegion::LowerBody:
+			return TEXT("inferior");
+		case EHMBodyRegion::Spine:
+			return TEXT("coluna");
+		case EHMBodyRegion::Chest:
+			return TEXT("tórax");
+		case EHMBodyRegion::Head:
+			return TEXT("cabeça");
+		case EHMBodyRegion::LeftArm:
+			return TEXT("braço esq.");
+		case EHMBodyRegion::RightArm:
+			return TEXT("braço dir.");
+		case EHMBodyRegion::LeftHand:
+			return TEXT("mão esq.");
+		case EHMBodyRegion::RightHand:
+			return TEXT("mão dir.");
+		case EHMBodyRegion::LeftLeg:
+			return TEXT("perna esq.");
+		case EHMBodyRegion::RightLeg:
+			return TEXT("perna dir.");
+		case EHMBodyRegion::LeftFoot:
+			return TEXT("pé esq.");
+		case EHMBodyRegion::RightFoot:
+			return TEXT("pé dir.");
+		default:
+			return Dash;
+		}
+	}
+
+	const TCHAR* DescribePhase(EHMBodyControlPhase Phase)
+	{
+		switch (Phase)
+		{
+		case EHMBodyControlPhase::Waiting:
+			return TEXT("espera");
+		case EHMBodyControlPhase::BlendingIn:
+			return TEXT("entra");
+		case EHMBodyControlPhase::Active:
+			return TEXT("ativo");
+		case EHMBodyControlPhase::BlendingOut:
+			return TEXT("sai");
+		case EHMBodyControlPhase::Finished:
+		default:
+			return TEXT("fim");
 		}
 	}
 
@@ -425,12 +509,25 @@ void SHMDebugHUD::Construct(const FArguments& InArgs)
 		]
 		+ SOverlay::Slot().HAlign(HAlign_Right).VAlign(VAlign_Top).Padding(ScreenMargin)
 		[
-			BuildHelp()
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Top)
+			[
+				BuildHelp()
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Top).Padding(PanelGap, 0.0f, 0.0f, 0.0f)
+			[
+				BuildLocomotionPanel()
+			]
+		]
+		+ SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(ScreenMargin, ScreenMargin, ScreenMargin, NoticeMargin)
+		[
+			BuildNotice()
 		]
 	];
 
 	SetMode(EHMHUDMode::Hidden);
 	SetHelpVisible(false);
+	SetNotice(FText::GetEmpty());
 }
 
 TSharedRef<SWidget> SHMDebugHUD::MakeHairline() const
@@ -600,6 +697,24 @@ TSharedRef<SWidget> SHMDebugHUD::BuildStrip()
 			]
 			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
 			[
+				SAssignNew(StripProfile, SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(DividerPadding)
+				[
+					MakeDivider()
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 6.0f, 0.0f)
+				[
+					MakeLabel(TEXT("Perfil"))
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SAssignNew(StripProfileName.Text, STextBlock)
+					.Font(LabelFont())
+					.ColorAndOpacity(FSlateColor(TextColor()))
+				]
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+			[
 				SAssignNew(StripRecording, SHorizontalBox)
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(DividerPadding)
 				[
@@ -718,12 +833,6 @@ TSharedRef<SWidget> SHMDebugHUD::BuildFeetSection()
 {
 	using namespace HumanMotion::DebugHUDPrivate;
 
-	const auto MakeHeading = [](const TCHAR* Text) -> TSharedRef<SWidget>
-	{
-		const TSharedRef<STextBlock> Heading = MakeLabel(Text);
-		Heading->SetJustification(ETextJustify::Right);
-		return Heading;
-	};
 	const auto MakeLegend = [this](const TCHAR* Text, const FLinearColor& Color) -> TSharedRef<SWidget>
 	{
 		return SNew(SHorizontalBox)
@@ -748,7 +857,7 @@ TSharedRef<SWidget> SHMDebugHUD::BuildFeetSection()
 	FFootCells& Right = PanelFeet[1];
 
 	const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
-	AddRow(*Box, MakeFeetRow(TEXT("Pés"), MakeHeading(TEXT("esquerdo")), MakeHeading(TEXT("direito"))));
+	AddRow(*Box, MakeFeetRow(TEXT("Pés"), MakeColumnHeading(TEXT("esquerdo")), MakeColumnHeading(TEXT("direito"))));
 	AddRow(*Box, MakeFeetRow(TEXT("Deslizamento, cm/s"), MakeFootValue(Left.Slide), MakeFootValue(Right.Slide)));
 	AddRow(*Box, MakeFeetRow(TEXT("Situação"), MakeFootState(Left), MakeFootState(Right)));
 	AddRow(*Box, MakeFeetRow(TEXT("Contato"), MakeFootValue(Left.Contact), MakeFootValue(Right.Contact)));
@@ -883,6 +992,166 @@ TSharedRef<SWidget> SHMDebugHUD::BuildPanel()
 		];
 }
 
+TSharedRef<SWidget> SHMDebugHUD::BuildLayerSection()
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	// Os rótulos com duas ou três grandezas precisam de mais espaço que os valores.
+	constexpr int32 LeanChars = 17;
+	constexpr int32 PelvisChars = 22;
+
+	const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
+	AddRow(*Box, MakeRow(EValue::LayerProfile, TEXT("Perfil de locomoção"), 22));
+	AddRow(*Box, MakeRow(EValue::LayerGait, TEXT("Marcha")));
+	AddRow(*Box, MakeRow(EValue::LayerSpeed, TEXT("Desejada / atual")));
+	AddRow(*Box, MakeRow(EValue::LayerAcceleration, TEXT("Aceleração, cm/s²")));
+	AddRow(*Box, MakeRow(EValue::LayerBraking, TEXT("Frenagem prevista")));
+	AddRow(*Box, MakeRow(EValue::LayerLastStop, TEXT("Última parada")));
+	AddRow(*Box, MakeRow(EValue::LayerLean, TEXT("Corpo: lateral / frente"), LeanChars));
+	AddRow(*Box, MakeRow(EValue::LayerPelvis, TEXT("Pelve: fr. / dir. / alto"), PelvisChars));
+	AddRow(*Box, MakeFeetRow(TEXT("Pés na camada de pose"), MakeColumnHeading(TEXT("esquerdo")), MakeColumnHeading(TEXT("direito"))));
+	AddRow(*Box, MakeFeetRow(TEXT("Apoio"), MakeFootValue(LayerFeet[0].Support), MakeFootValue(LayerFeet[1].Support)));
+	AddRow(*Box, MakeFeetRow(TEXT("Correção, cm"), MakeFootValue(LayerFeet[0].Lift), MakeFootValue(LayerFeet[1].Lift)));
+	AddRow(*Box, MakeRow(EValue::LayerEffort, TEXT("Esforço")), true);
+	AddRow(*Box, MakeRow(EValue::LayerBreath, TEXT("Respiração")), true);
+	AddRow(*Box, MakeRow(EValue::LayerComponentCost, TEXT("Custo do componente")), true);
+	AddRow(*Box, MakeRow(EValue::LayerNodeCost, TEXT("Custo do nó de pose")), true);
+	return Box;
+}
+
+TSharedRef<SWidget> SHMDebugHUD::BuildControlsSection()
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	constexpr int32 DetailChars = 26;
+
+	const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
+	AddRow(*Box, MakeRow(EValue::LayerControls, TEXT("Regiões controladas")));
+	for (FControlCells& Cells : ControlCells)
+	{
+		Cells.Label.MaxChars = 17;
+		Cells.Detail.MaxChars = DetailChars;
+		const TSharedRef<SWidget> Row = SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+			[
+				SAssignNew(Cells.Label.Text, STextBlock)
+				.Font(LabelFont())
+				.ColorAndOpacity(FSlateColor(TextColor()))
+			]
+			+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+			[
+				SNew(SBox)
+				.WidthOverride(DetailChars * CharWidth)
+				[
+					SAssignNew(Cells.Detail.Text, STextBlock)
+					.Font(ValueFont())
+					.ColorAndOpacity(FSlateColor(TextColor()))
+					.Justification(ETextJustify::Right)
+				]
+			];
+		Row->SetVisibility(EVisibility::Collapsed);
+		Cells.Row = Row;
+		AddRow(*Box, Row);
+	}
+	return Box;
+}
+
+TSharedRef<SWidget> SHMDebugHUD::BuildFeaturesSection()
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
+	AddRow(*Box, MakeRow(EValue::LayerFeatures, TEXT("Funcionalidades")));
+	for (int32 Index = 0; Index < NumFeatures; ++Index)
+	{
+		FFeatureCells& Cells = FeatureCells[Index];
+		// Sem espaço entre as linhas: o destaque da selecionada ocupa a altura inteira.
+		Box->AddSlot().AutoHeight()
+		[
+			SAssignNew(Cells.Row, SBorder)
+			.BorderImage(&FillBrush)
+			.BorderBackgroundColor(FSlateColor(FLinearColor::Transparent))
+			.Padding(FMargin(6.0f, 1.0f))
+			[
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 7.0f, 0.0f)
+				[
+					SAssignNew(Cells.Dot, SImage)
+					.Image(&DotBrush)
+				]
+				+ SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+				[
+					SNew(STextBlock)
+					.Text(UHMDebugHUDWidget::GetFeatureName(static_cast<EHMLocomotionFeature>(Index)))
+					.Font(LabelFont())
+					.ColorAndOpacity(FSlateColor(TextColor()))
+				]
+				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+				[
+					SAssignNew(Cells.State.Text, STextBlock)
+					.Font(LabelFont())
+				]
+			]
+		];
+	}
+	return Box;
+}
+
+TSharedRef<SWidget> SHMDebugHUD::BuildLocomotionPanel()
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	const FMargin SectionGap(0.0f, 7.0f);
+
+	return SAssignNew(LocomotionPanel, SBox)
+		.WidthOverride(PanelWidth)
+		.Visibility(EVisibility::Collapsed)
+		[
+			SNew(SBorder)
+			.BorderImage(&PanelBrush)
+			.Padding(FMargin(PanelPadding, 12.0f))
+			[
+				SNew(SVerticalBox)
+				+ SVerticalBox::Slot().AutoHeight()
+				[
+					BuildLayerSection()
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(SectionGap)
+				[
+					MakeHairline()
+				]
+				+ SVerticalBox::Slot().AutoHeight()
+				[
+					BuildControlsSection()
+				]
+				+ SVerticalBox::Slot().AutoHeight().Padding(SectionGap)
+				[
+					MakeHairline()
+				]
+				+ SVerticalBox::Slot().AutoHeight()
+				[
+					BuildFeaturesSection()
+				]
+			]
+		];
+}
+
+TSharedRef<SWidget> SHMDebugHUD::BuildNotice()
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	return SAssignNew(NoticeBox, SBorder)
+		.BorderImage(&PanelBrush)
+		.Padding(FMargin(PanelPadding, 8.0f))
+		[
+			SAssignNew(Notice.Text, STextBlock)
+			.Font(LabelFont())
+			.ColorAndOpacity(FSlateColor(TextColor()))
+			.Justification(ETextJustify::Center)
+			.WrapTextAt(520.0f)
+		];
+}
+
 TSharedRef<SWidget> SHMDebugHUD::BuildHelp()
 {
 	using namespace HumanMotion::DebugHUDPrivate;
@@ -970,6 +1239,12 @@ void SHMDebugHUD::SetHelpLines(const TArray<FText>& Lines)
 	}
 }
 
+void SHMDebugHUD::SetNotice(const FText& Text)
+{
+	Notice.Set(Text.ToString());
+	NoticeBox->SetVisibility(Text.IsEmpty() ? EVisibility::Collapsed : EVisibility::HitTestInvisible);
+}
+
 void SHMDebugHUD::PushSample(const FHMFrameSample& Sample)
 {
 	TOptional<float> Speed;
@@ -1001,13 +1276,23 @@ void SHMDebugHUD::Refresh(const FHMDebugHUDState& State)
 {
 	const bool bHasSample = State.Telemetry && State.Telemetry->GetTelemetryLevel() != EHMTelemetryLevel::Off && State.Telemetry->HasSample();
 	const FHMFrameSample* Sample = bHasSample ? &State.Telemetry->GetLatestSample() : nullptr;
+	const bool bPanel = Mode == EHMHUDMode::Full || Mode == EHMHUDMode::Technical;
 	if (Mode == EHMHUDMode::Compact)
 	{
 		RefreshStrip(State, Sample);
 	}
-	else if (Mode == EHMHUDMode::Full || Mode == EHMHUDMode::Technical)
+	else if (bPanel)
 	{
 		RefreshPanel(State, Sample);
+	}
+
+	const bool bLocomotionPanel = bPanel && State.Locomotion;
+	LocomotionPanel->SetVisibility(bLocomotionPanel ? EVisibility::HitTestInvisible : EVisibility::Collapsed);
+	if (bLocomotionPanel)
+	{
+		RefreshLocomotion(*State.Locomotion);
+		RefreshControls(State.BodyControl);
+		RefreshFeatures(*State.Locomotion, State.SelectedFeature);
 	}
 }
 
@@ -1028,6 +1313,12 @@ void SHMDebugHUD::RefreshStrip(const FHMDebugHUDState& State, const FHMFrameSamp
 		StripLocomotion.Set(DescribeLocomotion(Sample->LocomotionType));
 		RefreshFoot(*Sample, true, StripFeet[0]);
 		RefreshFoot(*Sample, false, StripFeet[1]);
+	}
+
+	StripProfile->SetVisibility(State.Locomotion ? EVisibility::HitTestInvisible : EVisibility::Collapsed);
+	if (State.Locomotion)
+	{
+		StripProfileName.Set(NameOrDash(State.Locomotion->GetState().Profile));
 	}
 
 	const bool bRecording = State.Telemetry && State.Telemetry->IsRecording();
@@ -1139,6 +1430,119 @@ void SHMDebugHUD::RefreshAnimation(const FHMFrameSample& Sample)
 		SetValue(EValue::Blend, Sample.Has(EHMDataField::BlendInfo)
 			? FString::Printf(TEXT("%d, principal %.0f%%"), Animation.NumBlendingAnimations, Animation.MainAnimationWeight * 100.0f)
 			: Unavailable);
+	}
+}
+
+void SHMDebugHUD::RefreshLocomotion(const UHMLocomotionComponent& Component)
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	const FString Unavailable(Dash);
+	const FHMLocomotionState& Motion = Component.GetState();
+	SetValue(EValue::LayerProfile, NameOrDash(Motion.Profile));
+	SetValue(EValue::LayerGait, FString(DescribeGait(Motion.Gait)) + (Motion.bHasInput
+		? TEXT(" · entrada ") + Number(Motion.InputMagnitude * 100.0, 0) + TEXT("%")
+		: FString(TEXT(" · sem entrada"))));
+	SetValue(EValue::LayerSpeed, Number(Motion.DesiredSpeed, 0) + TEXT(" / ") + Number(Motion.CurrentSpeed, 0) + TEXT(" cm/s"));
+	SetValue(EValue::LayerAcceleration, TEXT("frente ") + Number(Motion.LocalAcceleration.X, 0, true)
+		+ TEXT(", lado ") + Number(Motion.LocalAcceleration.Y, 0, true));
+
+	// "Casada": a frenagem foi ajustada à distância que falta na animação de parada.
+	FString Braking = Number(Motion.PredictedStopDistance, 0) + TEXT(" cm");
+	if (Motion.bBraking)
+	{
+		Braking += Motion.bStopMatched ? TEXT(", casada") : TEXT(", freando");
+	}
+	SetValue(EValue::LayerBraking, Braking);
+	SetValue(EValue::LayerLastStop, Motion.LastStopTime > 0.0f
+		? Number(Motion.LastStopDistance, 0) + TEXT(" cm em ") + Number(Motion.LastStopTime, 2) + TEXT(" s")
+		: Unavailable);
+
+	// Sem o nó de pose instalado, os zeros abaixo não seriam medidas.
+	const bool bHasPose = Component.IsPoseLayerInstalled();
+	const FHMBodyMechanicsOutput& Body = Component.GetBodyOutput();
+	SetValue(EValue::LayerLean, bHasPose
+		? Number(Body.LeanLateral, 1, true) + TEXT("° / ") + Number(Body.LeanForward, 1, true) + TEXT("°")
+		: Unavailable);
+	SetValue(EValue::LayerPelvis, bHasPose
+		? Number(Body.PelvisOffset.X, 1, true) + TEXT(" / ") + Number(Body.PelvisOffset.Y, 1, true) + TEXT(" / ") + Number(Body.PelvisOffset.Z, 1, true) + TEXT(" cm")
+		: Unavailable);
+
+	const auto RefreshLayerFoot = [&](FLayerFootCells& Cells, float Contact, float Lift)
+	{
+		Cells.Support.Set(bHasPose ? Number(Contact, 2) + (Contact >= 0.5f ? TEXT(" apoio") : TEXT(" livre")) : Unavailable);
+		Cells.Lift.Set(bHasPose ? Number(Lift, 1, true) : Unavailable);
+	};
+	RefreshLayerFoot(LayerFeet[0], Body.LeftContact, Body.LeftFootLift);
+	RefreshLayerFoot(LayerFeet[1], Body.RightContact, Body.RightFootLift);
+
+	if (Mode == EHMHUDMode::Technical)
+	{
+		SetValue(EValue::LayerEffort, Number(Motion.Effort * 100.0, 0) + TEXT("%"));
+		SetValue(EValue::LayerBreath, Motion.BreathPeriod > 0.0f
+			? TEXT("volume ") + Number(Motion.Breath * 100.0, 0) + TEXT("% · ") + Number(Motion.BreathPeriod, 1) + TEXT(" s")
+			: Unavailable);
+		SetValue(EValue::LayerComponentCost, Number(Component.GetLastTickCostMs(), 3) + TEXT(" ms"));
+		SetValue(EValue::LayerNodeCost, bHasPose ? Number(Body.CostMs, 3) + TEXT(" ms") : Unavailable);
+	}
+}
+
+void SHMDebugHUD::RefreshControls(const UHMBodyControlComponent* Component)
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	TArray<FHMBodyControlStatus> Controls;
+	if (Component)
+	{
+		Controls = Component->GetAllControls();
+		Controls.RemoveAll([](const FHMBodyControlStatus& Status) { return Status.Phase == EHMBodyControlPhase::Finished; });
+		Controls.StableSort([](const FHMBodyControlStatus& A, const FHMBodyControlStatus& B) { return A.Priority > B.Priority; });
+	}
+
+	FString Total(TEXT("nenhuma"));
+	if (!Component)
+	{
+		Total = Dash;
+	}
+	else if (Controls.Num() > MaxShownControls)
+	{
+		Total = FString::Printf(TEXT("%d, exibindo %d"), Controls.Num(), MaxShownControls);
+	}
+	else if (!Controls.IsEmpty())
+	{
+		Total = FString::FromInt(Controls.Num());
+	}
+	SetValue(EValue::LayerControls, Total);
+
+	for (int32 Index = 0; Index < MaxShownControls; ++Index)
+	{
+		FControlCells& Cells = ControlCells[Index];
+		const bool bShown = Controls.IsValidIndex(Index);
+		Cells.Row->SetVisibility(bShown ? EVisibility::HitTestInvisible : EVisibility::Collapsed);
+		if (bShown)
+		{
+			const FHMBodyControlStatus& Status = Controls[Index];
+			Cells.Label.Set(Status.Label.IsNone() ? FString(TEXT("sem nome")) : Status.Label.ToString());
+			Cells.Detail.Set(FString::Printf(TEXT("%s p%d %.0f%% %s"), DescribeRegion(Status.Region), Status.Priority,
+				Status.AppliedWeight * 100.0f, DescribePhase(Status.Phase)));
+		}
+	}
+}
+
+void SHMDebugHUD::RefreshFeatures(const UHMLocomotionComponent& Component, EHMLocomotionFeature Selected)
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	SetValue(EValue::LayerFeatures, Component.GetState().bPassthrough ? FString(TEXT("sem efeito no original")) : FString());
+	for (int32 Index = 0; Index < NumFeatures; ++Index)
+	{
+		const EHMLocomotionFeature Feature = static_cast<EHMLocomotionFeature>(Index);
+		const bool bEnabled = Component.IsFeatureEnabled(Feature);
+		FFeatureCells& Cells = FeatureCells[Index];
+		Cells.State.Set(bEnabled ? TEXT("ligado") : TEXT("desligado"));
+		Cells.State.Text->SetColorAndOpacity(FSlateColor(bEnabled ? TextColor() : MutedColor()));
+		Cells.Dot->SetColorAndOpacity(FSlateColor(bEnabled ? AccentColor() : HairlineColor()));
+		Cells.Row->SetBorderBackgroundColor(FSlateColor(Feature == Selected ? AccentColor().CopyWithNewOpacity(0.28f) : FLinearColor::Transparent));
 	}
 }
 

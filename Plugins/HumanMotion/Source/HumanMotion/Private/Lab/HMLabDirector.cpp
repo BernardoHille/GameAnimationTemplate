@@ -3,6 +3,8 @@
 #include "Lab/HMLabDirector.h"
 
 #include "Algo/Sort.h"
+#include "Async/Async.h"
+#include "BodyControl/HMBodyControlComponent.h"
 #include "Camera/CameraActor.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/PlayerCameraManager.h"
@@ -10,6 +12,8 @@
 #include "Components/CapsuleComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/SkeletalMeshComponent.h"
+#include "Components/TextRenderComponent.h"
+#include "Containers/Ticker.h"
 #include "Debug/HMDebugDrawComponent.h"
 #include "Debug/HMDebugHUDWidget.h"
 #include "Dom/JsonObject.h"
@@ -29,12 +33,16 @@
 #include "GameFramework/PlayerStart.h"
 #include "HAL/FileManager.h"
 #include "HumanMotionLog.h"
+#include "ImageCore.h"
+#include "ImageUtils.h"
 #include "InputAction.h"
 #include "InputCoreTypes.h"
 #include "InputMappingContext.h"
 #include "InputTriggers.h"
 #include "Kismet/GameplayStatics.h"
+#include "Lab/HMComparisonController.h"
 #include "Lab/HMLabZone.h"
+#include "Locomotion/HMLocomotionComponent.h"
 #include "Misc/App.h"
 #include "Misc/DateTime.h"
 #include "Misc/Paths.h"
@@ -53,6 +61,8 @@ namespace HumanMotion::LabDirectorPrivate
 {
 	constexpr int32 MappingPriority = 100;
 	constexpr int32 HUDZOrder = 1000;
+	/** Imagens comprimidas ao mesmo tempo. Com mais, a memória cresce e a máquina fica sem núcleos para o próprio jogo. */
+	constexpr int32 MaxImageWrites = 6;
 
 	constexpr float CameraBlendSeconds = 0.25f;
 	constexpr double YawFollowRate = 5.0;     // 1/s
@@ -63,6 +73,46 @@ namespace HumanMotion::LabDirectorPrivate
 
 	constexpr float TimeScales[] = {1.0f, 0.5f, 0.25f, 0.1f};
 	constexpr float MinTimeScale = 0.05f;
+
+	/** Quanto as câmeras gerais recuam para enquadrar também o personagem de comparação. */
+	constexpr double ComparisonCameraReach = 1.5;
+	/** Afastamento máximo que o enquadramento acompanha. Além dele a câmera fica com o jogador, que é o personagem em revisão. */
+	constexpr double ComparisonFramingLimit = 400.0;
+	/** Quanto o personagem de comparação precisa passar para o lado da câmera antes que ela troque de lado. */
+	constexpr double CameraSideTolerance = 80.0;
+	/** Alcance da procura do piso, para cima e para baixo, onde o personagem de comparação ficará. */
+	constexpr double ComparisonFloorReach = 120.0;
+	constexpr double LabelClearance = 18.0;
+
+	/**
+	 * Liga o passo de tempo fixo na frequência pedida, ou devolve o que havia antes, com zero. O relógio do motor é herdado por
+	 * tarefa: o que se altera nele durante o tick de um ator se perde quando a tarefa termina. Por isso a troca espera o ticker do
+	 * motor, que roda depois dos atores e antes do quadro seguinte.
+	 */
+	void RequestFixedTimeStep(int32 FrameRate)
+	{
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([FrameRate](float)
+		{
+			static TOptional<TPair<bool, double>> Previous;
+			if (FrameRate > 0)
+			{
+				if (!Previous)
+				{
+					Previous.Emplace(FApp::UseFixedTimeStep(), FApp::GetFixedDeltaTime());
+				}
+				FApp::SetFixedDeltaTime(1.0 / FrameRate);
+				FApp::SetUseFixedTimeStep(true);
+			}
+			else if (Previous)
+			{
+				FApp::SetFixedDeltaTime(Previous->Value);
+				FApp::SetUseFixedTimeStep(Previous->Key);
+				Previous.Reset();
+			}
+			return false;
+		}));
+	}
+	constexpr float LabelSize = 13.0f;
 
 	FText GetCameraName(EHMReviewCamera Value)
 	{
@@ -129,6 +179,51 @@ namespace HumanMotion::LabDirectorPrivate
 		}
 		const double HalfHeight = Start->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
 		return FTransform(FRotator(0.0, Start->GetActorRotation().Yaw, 0.0), Start->GetActorLocation() - FVector(0.0, 0.0, HalfHeight));
+	}
+
+	/**
+	 * Leva um personagem a um ponto, parado, com os PÉS na origem do transform. Com bRequireSpace, falha se não couber ali.
+	 * O CharacterMovement mantém a cápsula em uma pequena folga do piso; encostada, ela nasceria em penetração nas rampas.
+	 */
+	bool TeleportPawn(APawn& Pawn, const FTransform& Feet, bool bRequireSpace)
+	{
+		FVector Destination = Feet.GetLocation() + FVector(0.0, 0.0, GetCentreHeight(Pawn));
+		if (ACharacter* Character = Cast<ACharacter>(&Pawn))
+		{
+			Destination.Z += 0.5 * (UCharacterMovementComponent::MIN_FLOOR_DIST + UCharacterMovementComponent::MAX_FLOOR_DIST);
+			if (Character->IsPlayingRootMotion())
+			{
+				// Uma montage com alvo em mundo (transposição) arrastaria o personagem de volta ao ponto de origem.
+				Character->StopAnimMontage();
+			}
+		}
+		if (!Pawn.TeleportTo(Destination, FRotator(0.0, Feet.Rotator().Yaw, 0.0), false, !bRequireSpace))
+		{
+			return false;
+		}
+		if (UPawnMovementComponent* Movement = Pawn.GetMovementComponent())
+		{
+			Movement->StopMovementImmediately();
+		}
+		if (UHMLocomotionComponent* Locomotion = Pawn.FindComponentByClass<UHMLocomotionComponent>())
+		{
+			// Molas, cansaço e a frenagem em curso pertencem ao lugar de onde ele saiu.
+			Locomotion->ResetDynamics();
+		}
+		return true;
+	}
+
+	/** Quem é quem na comparação. Com o componente, vale o nome do perfil, mesmo o que não altera nada: senão os dois seriam "Original". */
+	FText DescribeSubject(const APawn& Pawn)
+	{
+		const UHMLocomotionComponent* Locomotion = Pawn.FindComponentByClass<UHMLocomotionComponent>();
+		if (!Locomotion)
+		{
+			return LOCTEXT("SubjectOriginal", "Original");
+		}
+		const UHMCharacterLocomotionProfile* Profile = Locomotion->GetProfile();
+		return Profile ? FText::Format(LOCTEXT("SubjectHumanMotion", "HumanMotion: {0}"), FText::FromName(Profile->ProfileName))
+			: LOCTEXT("SubjectNoProfile", "HumanMotion, sem perfil");
 	}
 
 	FText MakeHelpLine(const FString& Key, const FText& Description)
@@ -204,6 +299,7 @@ void AHMLabDirector::Tick(float DeltaSeconds)
 	UpdateCurrentZone();
 	// Tempo real: em câmera lenta a suavização continua com a mesma resposta. Em sequências, é o passo fixo da imagem.
 	UpdateCamera(FMath::Min(GetWorld()->DeltaRealTimeSeconds, 0.1f));
+	UpdateComparison();
 	if (HUD)
 	{
 		HUD->TimeScale = GetTimeScale();
@@ -275,6 +371,7 @@ bool AHMLabDirector::TryInitialize()
 	if (HUD)
 	{
 		HUD->AddToPlayerScreen(HUDZOrder);
+		HUD->SelectedFeature = SelectedFeature;
 	}
 
 	CreateInput();
@@ -371,6 +468,11 @@ void AHMLabDirector::CreateInput()
 	AddKey(EKeys::K, [this]() { ToggleRecording(); });
 	AddKey(EKeys::P, [this]() { ToggleImageSequence(); });
 	AddKey(EKeys::H, [this]() { ToggleHelp(); });
+	AddKey(EKeys::L, [this]() { CycleLocomotionProfile(); });
+	AddKey(EKeys::I, [this]() { SelectNextFeature(); });
+	AddKey(EKeys::Y, [this]() { ToggleSelectedFeature(); });
+	AddKey(EKeys::B, [this]() { ToggleBodyControlDemo(); });
+	AddKey(EKeys::G, [this]() { ToggleComparison(); });
 
 	EnsureMappingContext();
 	EnableInput(Controller);
@@ -470,6 +572,15 @@ void AHMLabDirector::ReleasePawn()
 	if (bManualRecording)
 	{
 		FinishRecording();
+	}
+	DestroyComparison();
+	if (const APawn* Pawn = ConfiguredPawn.Get())
+	{
+		UHMBodyControlComponent* BodyControl = Pawn->FindComponentByClass<UHMBodyControlComponent>();
+		if (BodyControl && BodyControl->HasBegunPlay() && BodyControl->IsRightArmDemoActive())
+		{
+			BodyControl->ToggleRightArmDemo();
+		}
 	}
 
 	// Depois do EndPlay do componente, mudar o nível registraria delegates outra vez em um mundo que está acabando.
@@ -639,34 +750,17 @@ bool AHMLabDirector::TeleportPlayer(const FTransform& FeetTransform)
 		return false;
 	}
 
-	FVector Destination = FeetTransform.GetLocation() + FVector(0.0, 0.0, HumanMotion::LabDirectorPrivate::GetCentreHeight(*Pawn));
-	ACharacter* Character = Cast<ACharacter>(Pawn);
-	if (Character)
-	{
-		// O CharacterMovement mantém a cápsula nesta folga do piso; encostada, ela nasceria em penetração nas rampas.
-		Destination.Z += 0.5 * (UCharacterMovementComponent::MIN_FLOOR_DIST + UCharacterMovementComponent::MAX_FLOOR_DIST);
-		if (Character->IsPlayingRootMotion())
-		{
-			// Uma montage com alvo em mundo (transposição) arrastaria o personagem de volta ao ponto de origem.
-			Character->StopAnimMontage();
-		}
-	}
-
-	const FRotator Facing(0.0, FeetTransform.Rotator().Yaw, 0.0);
 	if (UHMCharacterTelemetryComponent* Component = Telemetry.Get())
 	{
 		Component->NotifyTeleport();
 	}
-	if (!Pawn->TeleportTo(Destination, Facing, false, true))
+	if (!HumanMotion::LabDirectorPrivate::TeleportPawn(*Pawn, FeetTransform, false))
 	{
-		UE_LOG(LogHumanMotionLab, Warning, TEXT("O personagem não pôde ser teleportado para %s."), *Destination.ToCompactString());
+		UE_LOG(LogHumanMotionLab, Warning, TEXT("O personagem não pôde ser teleportado para %s."), *FeetTransform.GetLocation().ToCompactString());
 		return false;
 	}
-	if (UPawnMovementComponent* Movement = Pawn->GetMovementComponent())
-	{
-		Movement->StopMovementImmediately();
-	}
-	Controller->SetControlRotation(Facing);
+	PlaceComparison(FeetTransform, true);
+	Controller->SetControlRotation(FRotator(0.0, FeetTransform.Rotator().Yaw, 0.0));
 	if (Controller->PlayerCameraManager)
 	{
 		Controller->PlayerCameraManager->SetGameCameraCutThisFrame();
@@ -773,6 +867,25 @@ void AHMLabDirector::UpdateCamera(float DeltaSeconds)
 
 	const FVector Feet = GetFeet(*Pawn);
 	const double Yaw = Pawn->GetActorRotation().Yaw;
+
+	// O outro personagem não gira em torno do jogador: quando este vira, quem estava à direita passa para a esquerda.
+	const double Across = FRotator(0.0, Yaw, 0.0).UnrotateVector(GetComparisonSeparation(*Pawn)).Y;
+	double NewSide = CameraSide;
+	if (!bComparisonActive)
+	{
+		NewSide = 1.0;
+	}
+	else if (FMath::Abs(Across) > CameraSideTolerance)
+	{
+		NewSide = Across > 0.0 ? -1.0 : 1.0;
+	}
+	if (NewSide != CameraSide)
+	{
+		CameraSide = NewSide;
+		// Um corte: deslizando de um lado ao outro, a câmera atravessaria os personagens.
+		bCameraNeedsSnap |= Camera == EHMReviewCamera::Side || Camera == EHMReviewCamera::ThreeQuarter || Camera == EHMReviewCamera::FeetCloseUp;
+	}
+
 	if (bCameraNeedsSnap)
 	{
 		SmoothedTarget = Feet;
@@ -816,36 +929,54 @@ void AHMLabDirector::UpdateCamera(float DeltaSeconds)
 	bBlendIntoReview = false;
 }
 
+FVector AHMLabDirector::GetComparisonSeparation(const APawn& Pawn) const
+{
+	if (!bComparisonActive || !IsValid(ComparisonPawn))
+	{
+		return FVector::ZeroVector;
+	}
+	// Só no plano: a altura do alvo já é suavizada, e somar a do outro devolveria à câmera os degraus que ele sobe.
+	const FVector Separation = ComparisonPawn->GetActorLocation() - Pawn.GetActorLocation();
+	return FVector(Separation.X, Separation.Y, 0.0).GetClampedToMaxSize2D(HumanMotion::LabDirectorPrivate::ComparisonFramingLimit);
+}
+
 AHMLabDirector::FCameraPose AHMLabDirector::ComputeCameraPose(const APawn& Pawn) const
 {
 	using namespace HumanMotion::LabDirectorPrivate;
 
 	const FRotator Heading(0.0, SmoothedYaw, 0.0);
-	const FVector Chest = SmoothedTarget + FVector(0.0, 0.0, ChestHeight);
+
+	// Com o personagem de comparação em cena, as câmeras gerais recuam e miram o meio, para caberem os dois. A lateral e a dos
+	// pés continuam no jogador, mas do lado oposto: daquele em que o outro está, ficariam dentro dele.
+	const bool bFrameBoth = bComparisonActive && Camera != EHMReviewCamera::Side && Camera != EHMReviewCamera::FeetCloseUp
+		&& Camera != EHMReviewCamera::Observation;
+	const FVector Centre = bFrameBoth ? SmoothedTarget + GetComparisonSeparation(Pawn) * 0.5 : SmoothedTarget;
+	const double Reach = bFrameBoth ? ComparisonCameraReach : 1.0;
+	const FVector Chest = Centre + FVector(0.0, 0.0, ChestHeight);
 
 	FCameraPose Pose;
 	FVector LookAt = Chest;
 	switch (Camera)
 	{
 	case EHMReviewCamera::Side:
-		Pose.Location = SmoothedTarget + Heading.RotateVector(FVector(0.0, 240.0, 105.0));
+		Pose.Location = Centre + Heading.RotateVector(FVector(0.0, 240.0 * CameraSide, 105.0));
 		break;
 	case EHMReviewCamera::Front:
-		Pose.Location = SmoothedTarget + Heading.RotateVector(FVector(280.0, 0.0, 120.0));
+		Pose.Location = Centre + Heading.RotateVector(FVector(280.0 * Reach, 0.0, 120.0));
 		Pose.FieldOfView = 70.0f;
 		break;
 	case EHMReviewCamera::Rear:
-		Pose.Location = SmoothedTarget + Heading.RotateVector(FVector(-280.0, 0.0, 130.0));
+		Pose.Location = Centre + Heading.RotateVector(FVector(-280.0 * Reach, 0.0, 130.0));
 		Pose.FieldOfView = 70.0f;
 		break;
 	case EHMReviewCamera::Top:
 		// Olhar para baixo é degenerado para uma direção: o yaw precisa vir do personagem.
-		Pose.Location = SmoothedTarget + FVector(0.0, 0.0, 450.0);
+		Pose.Location = Centre + FVector(0.0, 0.0, 450.0 * Reach);
 		Pose.Rotation = FRotator(-90.0, SmoothedYaw, 0.0).Quaternion();
 		Pose.FieldOfView = 70.0f;
 		return Pose;
 	case EHMReviewCamera::ThreeQuarter:
-		Pose.Location = SmoothedTarget + Heading.RotateVector(FVector(210.0, 210.0, 145.0));
+		Pose.Location = Centre + Heading.RotateVector(FVector(210.0 * Reach, 210.0 * Reach * CameraSide, 145.0));
 		Pose.FieldOfView = 70.0f;
 		break;
 	case EHMReviewCamera::FeetCloseUp:
@@ -858,7 +989,7 @@ AHMLabDirector::FCameraPose AHMLabDirector::ComputeCameraPose(const APawn& Pawn)
 		}
 		const FVector Middle = GetFeetMidpoint(Pawn, *Profile, SmoothedTarget);
 		LookAt = FVector(Middle.X, Middle.Y, SmoothedTarget.Z + FeetLookHeight);
-		Pose.Location = LookAt + Heading.RotateVector(FVector(25.0, 107.0, 10.0));
+		Pose.Location = LookAt + Heading.RotateVector(FVector(25.0, 107.0 * CameraSide, 10.0));
 		Pose.FieldOfView = 40.0f;
 
 		// Tão perto do chão, uma rampa transversal enterraria a câmera.
@@ -886,7 +1017,7 @@ AHMLabDirector::FCameraPose AHMLabDirector::ComputeCameraPose(const APawn& Pawn)
 		[[fallthrough]];
 	case EHMReviewCamera::Follow:
 	default:
-		Pose.Location = SmoothedTarget + FVector(-250.0, 250.0, 200.0);
+		Pose.Location = Centre + FVector(-250.0, 250.0, 200.0) * Reach;
 		Pose.FieldOfView = 70.0f;
 		break;
 	}
@@ -1021,10 +1152,329 @@ void AHMLabDirector::RefreshHelpLines()
 	Lines.Add(MakeHelpLine(TEXT("O"), LOCTEXT("HelpVisuals", "Visuais técnicos")));
 	Lines.Add(MakeHelpLine(TEXT("K"), LOCTEXT("HelpRecord", "Gravar telemetria (iniciar / encerrar)")));
 	Lines.Add(MakeHelpLine(TEXT("P"), LOCTEXT("HelpCapture", "Sequência de imagens (iniciar / encerrar)")));
+	Lines.Add(MakeHelpLine(TEXT("L"), LOCTEXT("HelpProfile", "Próximo perfil de locomoção")));
+	Lines.Add(MakeHelpLine(TEXT("I"), LOCTEXT("HelpSelectFeature", "Escolher a funcionalidade da locomoção")));
+	Lines.Add(MakeHelpLine(TEXT("Y"), LOCTEXT("HelpToggleFeature", "Ligar ou desligar a funcionalidade escolhida")));
+	Lines.Add(MakeHelpLine(TEXT("B"), LOCTEXT("HelpBodyControl", "Demonstração do braço direito")));
+	Lines.Add(MakeHelpLine(TEXT("G"), ComparisonPawnClass.IsNull()
+		? LOCTEXT("HelpComparisonUnavailable", "Personagem de comparação (sem classe definida)")
+		: LOCTEXT("HelpComparison", "Personagem de comparação, com as mesmas entradas")));
 	Lines.Add(MakeHelpLine(TEXT("H"), LOCTEXT("HelpHelp", "Mostrar ou ocultar esta ajuda")));
 	Lines.Add(MakeHelpLine(FString(), LOCTEXT("HelpCharacter", "Os controles do próprio personagem continuam ativos.")));
 	Lines.Add(MakeHelpLine(FString(), LOCTEXT("HelpMovement", "Em qualquer câmera, andar é relativo à direção de controle do jogo.")));
 	HUD->HelpLines = MoveTemp(Lines);
+}
+
+void AHMLabDirector::ShowNotice(const FText& Text) const
+{
+	if (HUD)
+	{
+		HUD->ShowNotice(Text);
+	}
+}
+
+// --- Locomoção ---
+
+UHMLocomotionComponent* AHMLabDirector::GetLocomotion() const
+{
+	const APawn* Pawn = ConfiguredPawn.Get();
+	return Pawn ? Pawn->FindComponentByClass<UHMLocomotionComponent>() : nullptr;
+}
+
+UHMLocomotionComponent* AHMLabDirector::RequireLocomotion() const
+{
+	UHMLocomotionComponent* Locomotion = GetLocomotion();
+	if (!Locomotion)
+	{
+		ShowNotice(LOCTEXT("NoLocomotion", "Este personagem não usa a locomoção do HumanMotion."));
+	}
+	return Locomotion;
+}
+
+void AHMLabDirector::CycleLocomotionProfile()
+{
+	UHMLocomotionComponent* Locomotion = RequireLocomotion();
+	if (!Locomotion)
+	{
+		return;
+	}
+	if (Locomotion->Profiles.IsEmpty())
+	{
+		ShowNotice(LOCTEXT("NoProfiles", "O personagem não tem perfis de locomoção cadastrados."));
+		return;
+	}
+	Locomotion->CycleProfile();
+	const UHMCharacterLocomotionProfile* Profile = Locomotion->GetProfile();
+	const FText ProfileName = Profile ? FText::FromName(Profile->ProfileName) : LOCTEXT("ProfileNone", "nenhum");
+	ShowNotice(FText::Format(LOCTEXT("ProfileChanged", "Perfil de locomoção: {0}"), ProfileName));
+	UE_LOG(LogHumanMotionLab, Log, TEXT("Perfil de locomoção: %s."), *ProfileName.ToString());
+}
+
+void AHMLabDirector::SelectNextFeature()
+{
+	const UHMLocomotionComponent* Locomotion = RequireLocomotion();
+	if (!Locomotion)
+	{
+		return;
+	}
+	SelectedFeature = static_cast<EHMLocomotionFeature>((static_cast<uint8>(SelectedFeature) + 1) % static_cast<uint8>(EHMLocomotionFeature::Count));
+	if (HUD)
+	{
+		HUD->SelectedFeature = SelectedFeature;
+	}
+	ShowNotice(FText::Format(Locomotion->IsFeatureEnabled(SelectedFeature)
+		? LOCTEXT("FeatureSelectedOn", "{0} (escolhida, ligada)")
+		: LOCTEXT("FeatureSelectedOff", "{0} (escolhida, desligada)"), UHMDebugHUDWidget::GetFeatureName(SelectedFeature)));
+}
+
+void AHMLabDirector::ToggleSelectedFeature()
+{
+	UHMLocomotionComponent* Locomotion = RequireLocomotion();
+	if (!Locomotion)
+	{
+		return;
+	}
+	const bool bEnable = !Locomotion->IsFeatureEnabled(SelectedFeature);
+	Locomotion->SetFeatureEnabled(SelectedFeature, bEnable);
+	const FText FeatureName = UHMDebugHUDWidget::GetFeatureName(SelectedFeature);
+	ShowNotice(FText::Format(bEnable ? LOCTEXT("FeatureOn", "{0}: ligado") : LOCTEXT("FeatureOff", "{0}: desligado"), FeatureName));
+	UE_LOG(LogHumanMotionLab, Log, TEXT("%s: %s."), *FeatureName.ToString(), bEnable ? TEXT("ligado") : TEXT("desligado"));
+}
+
+void AHMLabDirector::ToggleBodyControlDemo()
+{
+	const APawn* Pawn = ConfiguredPawn.Get();
+	UHMBodyControlComponent* BodyControl = Pawn ? Pawn->FindComponentByClass<UHMBodyControlComponent>() : nullptr;
+	if (!BodyControl)
+	{
+		ShowNotice(LOCTEXT("NoBodyControl", "Este personagem não tem controle corporal."));
+		return;
+	}
+	const bool bWasActive = BodyControl->IsRightArmDemoActive();
+	BodyControl->ToggleRightArmDemo();
+	if (BodyControl->IsRightArmDemoActive())
+	{
+		ShowNotice(LOCTEXT("ArmDemoOn", "Demonstração do braço direito: ligada"));
+	}
+	else
+	{
+		ShowNotice(bWasActive
+			? LOCTEXT("ArmDemoOff", "Demonstração do braço direito: encerrada")
+			: LOCTEXT("ArmDemoRefused", "O braço direito está sob outro controle: a demonstração foi recusada."));
+	}
+}
+
+// --- Personagem de comparação ---
+
+void AHMLabDirector::ToggleComparison()
+{
+	if (bComparisonActive)
+	{
+		DestroyComparison();
+		ShowNotice(LOCTEXT("ComparisonOff", "Personagem de comparação removido."));
+		return;
+	}
+	if (ComparisonPawnClass.IsNull())
+	{
+		ShowNotice(LOCTEXT("ComparisonUnavailable", "Comparação indisponível: defina Comparison Pawn Class no diretor do laboratório."));
+		return;
+	}
+	if (!SpawnComparison())
+	{
+		UE_LOG(LogHumanMotionLab, Warning, TEXT("Não foi possível criar o personagem de comparação (%s)."), *ComparisonPawnClass.ToString());
+		ShowNotice(LOCTEXT("ComparisonFailed", "Não foi possível criar o personagem de comparação. Veja o log."));
+		return;
+	}
+	ShowNotice(LOCTEXT("ComparisonOn", "Comparação ligada: os dois personagens recebem as mesmas entradas."));
+}
+
+bool AHMLabDirector::SpawnComparison()
+{
+	using namespace HumanMotion::LabDirectorPrivate;
+
+	UWorld* World = GetWorld();
+	APawn* Leader = ConfiguredPawn.Get();
+	UClass* PawnClass = ComparisonPawnClass.LoadSynchronous();
+	if (!World || !Leader || !PawnClass)
+	{
+		return false;
+	}
+
+	const FRotator Facing(0.0, Leader->GetActorRotation().Yaw, 0.0);
+	const FTransform SpawnTransform(Facing, Leader->GetActorLocation() + Facing.RotateVector(ComparisonOffset));
+	FActorSpawnParameters Parameters;
+	Parameters.ObjectFlags |= RF_Transient;
+	Parameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	ComparisonController = World->SpawnActor<AHMComparisonController>(Parameters);
+
+	Parameters.bDeferConstruction = true;
+	APawn* Twin = World->SpawnActor<APawn>(PawnClass, SpawnTransform, Parameters);
+	if (Twin)
+	{
+		// A classe pode pedir um jogador ou uma IA ao nascer; quem conduz este é só o controlador de comparação.
+		Twin->AutoPossessPlayer = EAutoReceiveInput::Disabled;
+		Twin->AutoPossessAI = EAutoPossessAI::Disabled;
+		Twin->FinishSpawning(SpawnTransform);
+	}
+	ComparisonPawn = Twin;
+	bComparisonActive = true;
+	if (!ComparisonController || !IsValid(Twin))
+	{
+		DestroyComparison();
+		return false;
+	}
+
+	// Só o de comparação muda: ignorar basta de um dos lados, e o personagem do jogador continua como o jogo o fez. Ignorar
+	// também os traços evita que câmera, pés e telemetria do jogador encontrem o outro no caminho.
+	const UPrimitiveComponent* LeaderRoot = Cast<UPrimitiveComponent>(Leader->GetRootComponent());
+	const ECollisionChannel LeaderChannel = LeaderRoot ? LeaderRoot->GetCollisionObjectType() : ECC_Pawn;
+	TInlineComponentArray<UPrimitiveComponent*> Primitives(Twin);
+	for (UPrimitiveComponent* Primitive : Primitives)
+	{
+		for (const ECollisionChannel Channel : { LeaderChannel, ECC_Visibility, ECC_Camera })
+		{
+			Primitive->SetCollisionResponseToChannel(Channel, ECR_Ignore);
+		}
+	}
+
+	ComparisonController->Possess(Twin);
+	const UPawnMovementComponent* LeaderMovement = Leader->GetMovementComponent();
+	PlaceComparison(FTransform(Facing, GetFeet(*Leader)), !LeaderMovement || LeaderMovement->IsMovingOnGround());
+	ComparisonController->Follow(*Leader, MirroredVariables);
+	if (UPawnMovementComponent* TwinMovement = Twin->GetMovementComponent(); TwinMovement && LeaderMovement)
+	{
+		// Ligada em movimento, a comparação não deve começar por uma arrancada que só um deles faz.
+		TwinMovement->Velocity = LeaderMovement->Velocity;
+	}
+
+	PlayerLabel = CreateLabel();
+	ComparisonLabel = CreateLabel();
+	bCameraNeedsSnap = true;
+	UE_LOG(LogHumanMotionLab, Log, TEXT("Personagem de comparação criado: %s."), *PawnClass->GetName());
+	return true;
+}
+
+void AHMLabDirector::PlaceComparison(const FTransform& LeaderFeet, bool bOnFloor)
+{
+	using namespace HumanMotion::LabDirectorPrivate;
+
+	if (!bComparisonActive || !IsValid(ComparisonPawn))
+	{
+		return;
+	}
+
+	const FRotator Facing(0.0, LeaderFeet.Rotator().Yaw, 0.0);
+	FCollisionQueryParams Params(SCENE_QUERY_STAT(HMLabComparisonFloor), false, ConfiguredPawn.Get());
+	Params.AddIgnoredActor(ComparisonPawn.Get());
+
+	const FVector Candidates[] = { ComparisonOffset, FVector(ComparisonOffset.X, -ComparisonOffset.Y, ComparisonOffset.Z) };
+	for (const FVector& Candidate : Candidates)
+	{
+		FVector Feet = LeaderFeet.GetLocation() + Facing.RotateVector(Candidate);
+		if (bOnFloor)
+		{
+			FHitResult Hit;
+			const FVector Reach(0.0, 0.0, ComparisonFloorReach);
+			if (!GetWorld()->LineTraceSingleByChannel(Hit, Feet + Reach, Feet - Reach, ECC_Visibility, Params) || Hit.bStartPenetrating)
+			{
+				continue;
+			}
+			Feet.Z = Hit.ImpactPoint.Z;
+		}
+		if (TeleportPawn(*ComparisonPawn, FTransform(Facing, Feet), true))
+		{
+			return;
+		}
+	}
+
+	// Os dois não colidem: sobrepostos ainda se comparam, e é melhor do que um deles nascer dentro de uma parede.
+	UE_LOG(LogHumanMotionLab, Warning, TEXT("Não há espaço ao lado do jogador: o personagem de comparação ficou no mesmo ponto."));
+	TeleportPawn(*ComparisonPawn, LeaderFeet, false);
+}
+
+void AHMLabDirector::UpdateComparison()
+{
+	if (!bComparisonActive)
+	{
+		return;
+	}
+	const APawn* Leader = ConfiguredPawn.Get();
+	if (!Leader || !IsValid(ComparisonPawn))
+	{
+		DestroyComparison();
+		ShowNotice(LOCTEXT("ComparisonLost", "O personagem de comparação deixou de existir e a comparação foi encerrada."));
+		return;
+	}
+	UpdateLabel(PlayerLabel, *Leader);
+	UpdateLabel(ComparisonLabel, *ComparisonPawn);
+}
+
+void AHMLabDirector::DestroyComparison()
+{
+	if (!bComparisonActive)
+	{
+		return;
+	}
+	bComparisonActive = false;
+	bCameraNeedsSnap = true;
+
+	const UWorld* World = GetWorld();
+	if (World && !World->bIsTearingDown)
+	{
+		// O personagem leva junto o controlador que o possui; a segunda verificação cobre o que ficou sem par.
+		if (IsValid(ComparisonPawn))
+		{
+			ComparisonPawn->Destroy();
+		}
+		if (IsValid(ComparisonController))
+		{
+			ComparisonController->Destroy();
+		}
+		for (UTextRenderComponent* Label : { PlayerLabel.Get(), ComparisonLabel.Get() })
+		{
+			if (IsValid(Label))
+			{
+				Label->DestroyComponent();
+			}
+		}
+	}
+	ComparisonPawn = nullptr;
+	ComparisonController = nullptr;
+	PlayerLabel = nullptr;
+	ComparisonLabel = nullptr;
+}
+
+UTextRenderComponent* AHMLabDirector::CreateLabel()
+{
+	// Texto no mundo, e não no HUD: a interface não entra nas sequências de imagens, e é nelas que mais importa saber quem é quem.
+	UTextRenderComponent* Label = NewObject<UTextRenderComponent>(this, NAME_None, RF_Transient);
+	Label->SetupAttachment(GetRootComponent());
+	Label->SetAbsolute(true, true, true);
+	Label->SetHorizontalAlignment(EHTA_Center);
+	Label->SetWorldSize(HumanMotion::LabDirectorPrivate::LabelSize);
+	Label->SetText(FText::GetEmpty());
+	Label->SetCastShadow(false);
+	Label->RegisterComponent();
+	return Label;
+}
+
+void AHMLabDirector::UpdateLabel(UTextRenderComponent* Label, const APawn& Pawn) const
+{
+	using namespace HumanMotion::LabDirectorPrivate;
+
+	if (!Label)
+	{
+		return;
+	}
+	const FText Subject = DescribeSubject(Pawn);
+	if (!Subject.EqualTo(Label->Text))
+	{
+		Label->SetText(Subject);
+	}
+	// Oposta à da câmera, e não apontada para ela: assim o texto fica reto também na vista superior.
+	const FRotator View = Controller->PlayerCameraManager ? Controller->PlayerCameraManager->GetCameraRotation() : Controller->GetControlRotation();
+	const FVector Head = GetFeet(Pawn) + FVector(0.0, 0.0, 2.0 * GetCentreHeight(Pawn) + LabelClearance);
+	Label->SetWorldLocationAndRotation(Head, FRotator(-View.Pitch, View.Yaw + 180.0, 0.0));
 }
 
 // --- Sequência de imagens ---
@@ -1044,7 +1494,7 @@ void AHMLabDirector::ToggleImageSequence()
 void AHMLabDirector::StartCapture()
 {
 	const UWorld* World = GetWorld();
-	const UGameViewportClient* ViewportClient = World ? World->GetGameViewport() : nullptr;
+	UGameViewportClient* ViewportClient = World ? World->GetGameViewport() : nullptr;
 	if (!bInitialized || !ViewportClient || !ViewportClient->Viewport)
 	{
 		UE_LOG(LogHumanMotionLab, Warning, TEXT("Sequência de imagens indisponível: não há uma viewport de jogo."));
@@ -1065,6 +1515,7 @@ void AHMLabDirector::StartCapture()
 	CaptureStartFrame = GFrameCounter;
 	CapturedFrames = 0;
 	SkippedFrames = 0;
+	FailedImages = 0;
 	CaptureResolution = FIntPoint::ZeroValue;
 	CaptureExtension.Reset();
 	PendingImage.Reset();
@@ -1074,10 +1525,15 @@ void AHMLabDirector::StartCapture()
 	bCapturing = true;
 	NoteCaptureState();
 
-	bPreviousUseFixedTimeStep = FApp::UseFixedTimeStep();
-	PreviousFixedDeltaTime = FApp::GetFixedDeltaTime();
-	FApp::SetFixedDeltaTime(1.0 / ActiveFrameRate);
-	FApp::SetUseFixedTimeStep(true);
+	HumanMotion::LabDirectorPrivate::RequestFixedTimeStep(ActiveFrameRate);
+
+	FSceneViewport* SceneViewport = ViewportClient->GetGameViewport();
+	if (SceneViewport && !SceneViewport->HasFixedSize() && CaptureSize.X > 0 && CaptureSize.Y > 0)
+	{
+		// Na janela a imagem fica esticada durante a gravação; o que é gravado sai na proporção pedida.
+		SceneViewport->SetFixedViewportSize(CaptureSize.X, CaptureSize.Y);
+		bViewportResized = true;
+	}
 
 	ViewportRenderedHandle = UGameViewportClient::OnViewportRendered().AddUObject(this, &AHMLabDirector::HandleViewportRendered);
 	ScreenshotProcessedHandle = FScreenshotRequest::OnScreenshotRequestProcessed().AddUObject(this, &AHMLabDirector::HandleScreenshotProcessed);
@@ -1093,10 +1549,13 @@ void AHMLabDirector::UpdateCapture()
 		return;
 	}
 	MarkRecordedSessions();
-	if (CaptureMarks.IsEmpty() || !FMath::IsNearlyEqual(CaptureMarks.Last().TimeScale, GetTimeScale()))
+	// Tempo, perfil e funcionalidades também mudam por fora deste ator, como pelo comando slomo ou por um teste.
+	const FCaptureMark Current = DescribeCaptureState();
+	const FCaptureMark* Last = CaptureMarks.IsEmpty() ? nullptr : &CaptureMarks.Last();
+	if (!Last || !FMath::IsNearlyEqual(Last->TimeScale, Current.TimeScale) || Last->bHasLocomotion != Current.bHasLocomotion
+		|| Last->Profile != Current.Profile || Last->FeatureMask != Current.FeatureMask || Last->bComparison != Current.bComparison)
 	{
-		// A dilatação também muda por fora deste ator, como pelo comando slomo.
-		NoteCaptureState();
+		CaptureMarks.Add(Current);
 	}
 
 	if (bImagePending)
@@ -1130,10 +1589,48 @@ void AHMLabDirector::HandleViewportRendered(FViewport* Viewport)
 	CaptureExtension = bHDR ? TEXT("exr") : TEXT("png");
 	CaptureResolution = Viewport->GetRenderTargetTextureSizeXY();
 	PendingImage = CaptureDirectory / FString::Printf(TEXT("frame_%05d.%s"), CapturedFrames, *CaptureExtension);
+	if (!bHDR)
+	{
+		SaveImageInBackground(*Viewport);
+		return;
+	}
 	FScreenshotRequest::RequestScreenshot(PendingImage, false, false, bHDR);
 	// O motor recorta a imagem pela resolução da última captura feita no processo. Zero, o valor inicial, é "sem recorte".
 	GScreenshotResolutionX = 0;
 	GScreenshotResolutionY = 0;
+}
+
+void AHMLabDirector::SaveImageInBackground(FViewport& Viewport)
+{
+	// A captura do motor comprime na thread do jogo: em 1080p são cerca de 0,3 s por imagem.
+	TArray<FColor> Pixels;
+	if (GetViewportScreenShot(&Viewport, Pixels) && Pixels.Num() == CaptureResolution.X * CaptureResolution.Y)
+	{
+		if (ImageWrites.Num() >= HumanMotion::LabDirectorPrivate::MaxImageWrites)
+		{
+			FinishImageWrite();
+		}
+		ImageWrites.Add(Async(EAsyncExecution::ThreadPool, [Pixels = MoveTemp(Pixels), Size = CaptureResolution, Path = PendingImage]() mutable
+		{
+			for (FColor& Pixel : Pixels)
+			{
+				Pixel.A = 255;
+			}
+			return FImageUtils::SaveImageByExtension(*Path, FImageView(Pixels.GetData(), Size.X, Size.Y));
+		}));
+		++CapturedFrames;
+		bImagePending = false;
+	}
+	PendingImage.Reset();
+}
+
+void AHMLabDirector::FinishImageWrite()
+{
+	if (!ImageWrites[0].Get())
+	{
+		++FailedImages;
+	}
+	ImageWrites.RemoveAt(0);
 }
 
 void AHMLabDirector::HandleScreenshotProcessed()
@@ -1159,13 +1656,29 @@ void AHMLabDirector::StopCapture()
 	}
 	bCapturing = false;
 	bImagePending = false;
+	while (!ImageWrites.IsEmpty())
+	{
+		FinishImageWrite();
+	}
+	if (FailedImages > 0)
+	{
+		UE_LOG(LogHumanMotionLab, Error, TEXT("%d imagens não puderam ser gravadas em %s. Confira o espaço em disco."), FailedImages, *CaptureDirectory);
+	}
 
 	UGameViewportClient::OnViewportRendered().Remove(ViewportRenderedHandle);
 	FScreenshotRequest::OnScreenshotRequestProcessed().Remove(ScreenshotProcessedHandle);
 	ViewportRenderedHandle.Reset();
 	ScreenshotProcessedHandle.Reset();
-	FApp::SetFixedDeltaTime(PreviousFixedDeltaTime);
-	FApp::SetUseFixedTimeStep(bPreviousUseFixedTimeStep);
+	HumanMotion::LabDirectorPrivate::RequestFixedTimeStep(0);
+	if (bViewportResized)
+	{
+		bViewportResized = false;
+		UGameViewportClient* ViewportClient = GetWorld() ? GetWorld()->GetGameViewport() : nullptr;
+		if (FSceneViewport* SceneViewport = ViewportClient ? ViewportClient->GetGameViewport() : nullptr)
+		{
+			SceneViewport->SetFixedViewportSize(0, 0);
+		}
+	}
 
 	WriteCaptureInfo();
 	RefreshHUDTexts();
@@ -1192,6 +1705,18 @@ void AHMLabDirector::WriteCaptureInfo() const
 	Info->SetStringField(TEXT("map"), World ? UWorld::RemovePIEPrefix(World->GetMapName()) : FString());
 	Info->SetStringField(TEXT("camera"), GetCameraId(CaptureMarks.IsEmpty() ? Camera : CaptureMarks[0].Camera));
 
+	// Sem o componente de locomoção os campos não existem: um perfil "vazio" seria lido como o do personagem original.
+	const auto WriteLocomotion = [](FJsonObject& Object, const FCaptureMark& Mark)
+	{
+		if (Mark.bHasLocomotion)
+		{
+			Object.SetStringField(TEXT("locomotionProfile"), Mark.Profile.ToString());
+			Object.SetNumberField(TEXT("featureMask"), Mark.FeatureMask);
+		}
+		Object.SetBoolField(TEXT("comparison"), Mark.bComparison);
+	};
+	WriteLocomotion(*Info, CaptureMarks.IsEmpty() ? DescribeCaptureState() : CaptureMarks[0]);
+
 	TArray<TSharedPtr<FJsonValue>> Changes;
 	for (const FCaptureMark& Mark : CaptureMarks)
 	{
@@ -1199,6 +1724,7 @@ void AHMLabDirector::WriteCaptureInfo() const
 		Entry->SetNumberField(TEXT("image"), Mark.Image);
 		Entry->SetStringField(TEXT("camera"), GetCameraId(Mark.Camera));
 		Entry->SetNumberField(TEXT("timeScale"), Mark.TimeScale);
+		WriteLocomotion(*Entry, Mark);
 		Changes.Add(MakeShared<FJsonValueObject>(Entry));
 	}
 	Info->SetArrayField(TEXT("changes"), Changes);
@@ -1217,14 +1743,28 @@ void AHMLabDirector::WriteCaptureInfo() const
 	}
 }
 
+AHMLabDirector::FCaptureMark AHMLabDirector::DescribeCaptureState() const
+{
+	FCaptureMark Mark;
+	Mark.Image = CapturedFrames;
+	Mark.Camera = Camera;
+	Mark.TimeScale = GetTimeScale();
+	Mark.bComparison = bComparisonActive;
+	if (const UHMLocomotionComponent* Locomotion = GetLocomotion())
+	{
+		const UHMCharacterLocomotionProfile* Profile = Locomotion->GetProfile();
+		Mark.bHasLocomotion = true;
+		Mark.Profile = Profile ? Profile->ProfileName : FName();
+		Mark.FeatureMask = Locomotion->GetFeatureMask();
+	}
+	return Mark;
+}
+
 void AHMLabDirector::NoteCaptureState()
 {
 	if (bCapturing)
 	{
-		FCaptureMark& Mark = CaptureMarks.AddDefaulted_GetRef();
-		Mark.Image = CapturedFrames;
-		Mark.Camera = Camera;
-		Mark.TimeScale = GetTimeScale();
+		CaptureMarks.Add(DescribeCaptureState());
 	}
 }
 

@@ -2,13 +2,18 @@
 
 #include "Debug/HMDebugHUDWidget.h"
 
+#include "BodyControl/HMBodyControlComponent.h"
 #include "Debug/SHMDebugHUD.h"
+#include "GameFramework/Actor.h"
 #include "HAL/PlatformTime.h"
+#include "Locomotion/HMLocomotionComponent.h"
 #include "Telemetry/HMCharacterTelemetryComponent.h"
 #include "Widgets/Layout/SDPIScaler.h"
 #include "Widgets/SOverlay.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(HMDebugHUDWidget)
+
+#define LOCTEXT_NAMESPACE "HMDebugHUDWidget"
 
 namespace HumanMotion::DebugHUDWidgetPrivate
 {
@@ -66,6 +71,36 @@ void UHMDebugHUDWidget::SetTelemetry(UHMCharacterTelemetryComponent* InTelemetry
 	RefreshText();
 }
 
+void UHMDebugHUDWidget::ShowNotice(const FText& Text, float Seconds)
+{
+	if (HUDWidget.IsValid() && FMath::IsFinite(Seconds))
+	{
+		const bool bVisible = !Text.IsEmpty() && Seconds > 0.0f;
+		HUDWidget->SetNotice(bVisible ? Text : FText::GetEmpty());
+		NoticeEndSeconds = bVisible ? FPlatformTime::Seconds() + Seconds : 0.0;
+	}
+}
+
+FText UHMDebugHUDWidget::GetFeatureName(EHMLocomotionFeature Feature)
+{
+	switch (Feature)
+	{
+	case EHMLocomotionFeature::Inertia: return LOCTEXT("FeatureInertia", "Inércia e aceleração");
+	case EHMLocomotionFeature::Braking: return LOCTEXT("FeatureBraking", "Frenagem");
+	case EHMLocomotionFeature::CurveCorrections: return LOCTEXT("FeatureCurves", "Curvas e viradas");
+	case EHMLocomotionFeature::FootStabilization: return LOCTEXT("FeatureFeet", "Estabilização dos pés");
+	case EHMLocomotionFeature::PelvisAdjustment: return LOCTEXT("FeaturePelvis", "Ajuste da pelve");
+	case EHMLocomotionFeature::ProceduralLean: return LOCTEXT("FeatureLean", "Inclinação do corpo");
+	case EHMLocomotionFeature::SecondaryMotion: return LOCTEXT("FeatureSecondary", "Movimento secundário");
+	case EHMLocomotionFeature::Breathing: return LOCTEXT("FeatureBreathing", "Respiração");
+	case EHMLocomotionFeature::IdleVariations: return LOCTEXT("FeatureIdle", "Variações de repouso");
+	case EHMLocomotionFeature::BodyControl: return LOCTEXT("FeatureBodyControl", "Controle corporal");
+	case EHMLocomotionFeature::MotionMatching: return LOCTEXT("FeatureMotionMatching", "Bancos e misturas do perfil");
+	case EHMLocomotionFeature::Count:
+	default: return FText::GetEmpty();
+	}
+}
+
 void UHMDebugHUDWidget::UpdateSampleBinding()
 {
 	const bool bWanted = HUDWidget.IsValid() && (Mode == EHMHUDMode::Full || Mode == EHMHUDMode::Technical);
@@ -114,6 +149,12 @@ void UHMDebugHUDWidget::RefreshText()
 
 	FHMDebugHUDState State;
 	State.Telemetry = Telemetry.Get();
+	if (const AActor* Observed = State.Telemetry ? State.Telemetry->GetObservedActor() : nullptr)
+	{
+		State.Locomotion = Observed->FindComponentByClass<UHMLocomotionComponent>();
+		State.BodyControl = Observed->FindComponentByClass<UHMBodyControlComponent>();
+	}
+	State.SelectedFeature = SelectedFeature;
 	State.FrameMs = SmoothedFrameMs;
 	State.Zone = ZoneName;
 	State.Test = TestName;
@@ -133,6 +174,7 @@ TSharedRef<SWidget> UHMDebugHUDWidget::RebuildWidget()
 	NativeHUD->SetHelpVisible(bHelpVisible);
 	LastTickSeconds = 0.0;
 	SmoothedFrameMs = 0.0;
+	NoticeEndSeconds = 0.0;
 	UpdateSampleBinding();
 	RefreshText();
 
@@ -166,7 +208,13 @@ void UHMDebugHUDWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTim
 	Super::NativeTick(MyGeometry, InDeltaTime);
 	using namespace HumanMotion::DebugHUDWidgetPrivate;
 
-	if (Mode == EHMHUDMode::Hidden && !bHelpVisible)
+	const double NowSeconds = FPlatformTime::Seconds();
+	if (NoticeEndSeconds > 0.0 && NowSeconds >= NoticeEndSeconds)
+	{
+		ShowNotice(FText::GetEmpty());
+	}
+
+	if (Mode == EHMHUDMode::Hidden && !bHelpVisible && NoticeEndSeconds <= 0.0)
 	{
 		LastTickSeconds = 0.0;
 		SmoothedFrameMs = 0.0;
@@ -184,7 +232,6 @@ void UHMDebugHUDWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTim
 	}
 
 	// InDeltaTime e FApp seguem o passo fixo das capturas; só o relógio de parede diz quanto o quadro demorou.
-	const double NowSeconds = FPlatformTime::Seconds();
 	const double FrameSeconds = LastTickSeconds > 0.0 ? NowSeconds - LastTickSeconds : 0.0;
 	LastTickSeconds = NowSeconds;
 
@@ -204,3 +251,5 @@ void UHMDebugHUDWidget::NativeTick(const FGeometry& MyGeometry, float InDeltaTim
 		RefreshText();
 	}
 }
+
+#undef LOCTEXT_NAMESPACE

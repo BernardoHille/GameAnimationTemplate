@@ -11,6 +11,7 @@
 #include "HMCharacterTelemetryComponent.generated.h"
 
 class UAnimInstance;
+class UHMLocomotionComponent;
 class UHMSkeletonProfile;
 class USkeletalMesh;
 class USkeletalMeshComponent;
@@ -132,6 +133,8 @@ public:
 	/** Sessão em andamento ou, depois de EndSession, a última encerrada (até a próxima StartSession/ResetSession). */
 	TConstArrayView<FHMFrameSample> GetSamples() const;
 	TConstArrayView<FHMTelemetryEvent> GetEvents() const;
+	/** Unir a GetSamples() por FrameNumber. Vazia se o ator observado não tem UHMLocomotionComponent. */
+	TConstArrayView<FHMProceduralSample> GetProceduralSamples() const;
 
 	/** Disparado após cada amostra, na game thread. */
 	FHMSampleDelegate OnSample;
@@ -173,6 +176,7 @@ private:
 	/** Verdadeiro se um traço encontrou a superfície sob este pé. */
 	bool CollectFoot(bool bLeft, const FCollectContext& Context, FHMFrameSample& Sample);
 	void Record(const FHMFrameSample& Sample);
+	void RecordProcedural(const UHMLocomotionComponent& Component, const FHMFrameSample& Sample);
 	double GetSessionClock() const;
 	void RestartSessionClock();
 	void ResetAnalyzers(bool bAccumulate);
@@ -193,6 +197,8 @@ private:
 	TWeakObjectPtr<USkeletalMeshComponent> Mesh;
 	TWeakObjectPtr<const USkeletalMesh> RigAsset;
 	TWeakObjectPtr<const UAnimInstance> ObservedAnimInstance;
+	/** Locomoção do ator observado durante a gravação. Nula no personagem original. */
+	TWeakObjectPtr<const UHMLocomotionComponent> Locomotion;
 	FDelegateHandle PoseHandle;
 	FDelegateHandle PostTickHandle;
 	uint64 LastPoseFrame = 0;
@@ -240,6 +246,7 @@ private:
 	TArray<FName> MovementModes;
 	TMap<FString, FString> Metadata;
 	TArray<FHMFrameSample> Samples;
+	TArray<FHMProceduralSample> ProceduralSamples;
 	TArray<FHMTelemetryEvent> Events;
 	TArray<double> CostsMs;
 	double LastCostMs = 0.0;

@@ -12,6 +12,8 @@ struct FHMSessionData
 	/** Configuração e ambiente: mapa, build, limiares, codificação das curvas etc. */
 	TMap<FString, FString> Metadata;
 	TArray<FHMFrameSample> Samples;
+	/** Vazia se o ator observado não tinha UHMLocomotionComponent. */
+	TArray<FHMProceduralSample> ProceduralSamples;
 	TArray<FHMTelemetryEvent> Events;
 	TArray<FHMFootStance> StancesLeft;
 	TArray<FHMFootStance> StancesRight;
@@ -36,7 +38,10 @@ public:
 	/** Pasta em que a sessão será gravada: Sessions/<SessionId>. */
 	static FString GetSessionDirectory(const FString& SessionId);
 
-	/** Enfileira a gravação de frames.csv, stances.csv, events.csv e session.json. Retorna imediatamente. */
+	/**
+	 * Enfileira a gravação de frames.csv, stances.csv, events.csv e session.json. Retorna imediatamente.
+	 * Também grava procedural.csv quando a sessão tem amostras procedurais; as colunas frame e time_s o ligam a frames.csv.
+	 */
 	static void ExportAsync(TSharedRef<const FHMSessionData> Session);
 
 	/** Bloqueia até que toda gravação pendente termine. Chamado ao descarregar o módulo e por testes. */
@@ -44,6 +49,7 @@ public:
 
 	/** Conteúdo exato dos arquivos, separado da escrita para poder ser testado. */
 	static FString BuildFramesCsv(const FHMSessionData& Session);
+	static FString BuildProceduralCsv(const FHMSessionData& Session);
 	static FString BuildStancesCsv(const FHMSessionData& Session);
 	static FString BuildEventsCsv(const FHMSessionData& Session);
 	static FString BuildSessionJson(const FHMSessionData& Session);

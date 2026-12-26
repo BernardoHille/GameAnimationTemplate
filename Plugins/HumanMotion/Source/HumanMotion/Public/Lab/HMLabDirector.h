@@ -2,21 +2,26 @@
 
 #pragma once
 
+#include "Async/Future.h"
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "Locomotion/HMLocomotionTypes.h"
 #include "Telemetry/HMTelemetryTypes.h"
 #include "HMLabDirector.generated.h"
 
 class ACameraActor;
+class AHMComparisonController;
 class AHMLabZone;
 class APlayerController;
 class FViewport;
 class UHMCharacterTelemetryComponent;
 class UHMDebugDrawComponent;
 class UHMDebugHUDWidget;
+class UHMLocomotionComponent;
 class UHMSkeletonProfile;
 class UInputAction;
 class UInputMappingContext;
+class UTextRenderComponent;
 struct FKey;
 
 UENUM(BlueprintType)
@@ -44,6 +49,8 @@ enum class EHMReviewCamera : uint8
  * Teclas (nenhuma é usada pelo template ou reservada pelo PIE):
  *   1-9 zonas | 0 início | Backspace reiniciar ponto | V câmera | T tempo | U HUD | O visuais técnicos
  *   K gravar telemetria | P sequência de imagens | H ajuda
+ *   L próximo perfil de locomoção | I escolher funcionalidade | Y ligar ou desligar a escolhida
+ *   B demonstração do braço direito | G personagem de comparação ao lado do jogador
  */
 UCLASS()
 class HUMANMOTION_API AHMLabDirector : public AActor
@@ -68,6 +75,25 @@ public:
 	/** Duração máxima do vídeo resultante. Com o tempo dilatado, cobre proporcionalmente menos tempo de jogo. */
 	UPROPERTY(EditAnywhere, Category = "HumanMotion|Lab", meta = (ClampMin = "1", ClampMax = "30"))
 	float MaxCaptureSeconds = 10.0f;
+
+	/** Resolução das imagens, qualquer que seja o tamanho da janela. Zero = a da janela. */
+	UPROPERTY(EditAnywhere, Category = "HumanMotion|Lab", meta = (ClampMin = "0", ClampMax = "3840"))
+	FIntPoint CaptureSize = FIntPoint(1920, 1080);
+
+	/** Personagem criado ao lado do jogador para repetir as mesmas entradas, em geral o original. Vazio = comparação indisponível. */
+	UPROPERTY(EditAnywhere, Category = "HumanMotion|Lab")
+	TSoftClassPtr<APawn> ComparisonPawnClass;
+
+	/**
+	 * Variáveis do personagem copiadas para o de comparação todo quadro, se existirem com o mesmo tipo nos dois. Só estado de
+	 * entrada: copiar o que a locomoção decide (a marcha, por exemplo) levaria para o original o que se quer comparar.
+	 */
+	UPROPERTY(EditAnywhere, Category = "HumanMotion|Lab")
+	TArray<FName> MirroredVariables;
+
+	/** Posição em relação ao jogador, no referencial dele: X = frente, Y = direita. */
+	UPROPERTY(EditAnywhere, Category = "HumanMotion|Lab", meta = (Units = "cm"))
+	FVector ComparisonOffset = FVector(0.0, 250.0, 0.0);
 
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab", meta = (WorldContext = "WorldContextObject"))
 	static AHMLabDirector* Get(const UObject* WorldContextObject);
@@ -119,6 +145,31 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
 	void ToggleHelp();
 
+	/** Próximo perfil do UHMLocomotionComponent do jogador. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void CycleLocomotionProfile();
+
+	/** Muda a funcionalidade sobre a qual ToggleSelectedFeature age. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void SelectNextFeature();
+
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void ToggleSelectedFeature();
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
+	EHMLocomotionFeature GetSelectedFeature() const { return SelectedFeature; }
+
+	/** Ergue ou devolve o braço direito pelo UHMBodyControlComponent do jogador. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void ToggleBodyControlDemo();
+
+	/** Cria ou remove o personagem de comparação. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void ToggleComparison();
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
+	APawn* GetComparisonPawn() const { return ComparisonPawn; }
+
 	/** Inicia ou encerra uma sequência PNG numerada em Saved/HumanMotion/Videos/<nome>. */
 	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
 	void ToggleImageSequence();
@@ -136,8 +187,13 @@ public:
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
 	UHMCharacterTelemetryComponent* GetTelemetry() const;
 
+	/** Do personagem do jogador; nullptr no original. */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
+	UHMLocomotionComponent* GetLocomotion() const;
+
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
 	UHMDebugHUDWidget* GetHUD() const { return HUD; }
+	TConstArrayView<FName> GetMirroredVariables() const { return MirroredVariables; }
 
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
 	float GetTimeScale() const;
@@ -156,12 +212,17 @@ private:
 		float FieldOfView = 75.0f;
 	};
 
-	/** Câmera e escala de tempo em vigor a partir de uma imagem da sequência. */
+	/** O que estava em vigor a partir de uma imagem da sequência. */
 	struct FCaptureMark
 	{
 		int32 Image = 0;
 		EHMReviewCamera Camera = EHMReviewCamera::Gameplay;
 		float TimeScale = 1.0f;
+		/** Falso no personagem original: perfil e máscara não existem. */
+		bool bHasLocomotion = false;
+		FName Profile;
+		int32 FeatureMask = 0;
+		bool bComparison = false;
 	};
 
 	/** Espera o PlayerController local e então cria entrada, HUD e câmera. Verdadeiro quando pronto. */
@@ -181,6 +242,8 @@ private:
 
 	void UpdateCamera(float DeltaSeconds);
 	FCameraPose ComputeCameraPose(const APawn& Pawn) const;
+	/** Do jogador ao personagem de comparação, no plano e em eixos do mundo. Zero sem comparação. */
+	FVector GetComparisonSeparation(const APawn& Pawn) const;
 	void RestoreGameplayView(float BlendTime);
 	bool ResolveObservationZone();
 	void UpdateCurrentZone();
@@ -188,14 +251,31 @@ private:
 	void RefreshHUDTexts();
 	void RefreshHelpLines();
 
+	/** Responde a uma tecla no HUD, em qualquer modo. */
+	void ShowNotice(const FText& Text) const;
+	/** O componente de locomoção do jogador, ou nullptr depois de avisar que ele não existe. */
+	UHMLocomotionComponent* RequireLocomotion() const;
+
+	bool SpawnComparison();
+	/** Põe o personagem de comparação ao lado do ponto em que estão os pés do jogador, do lado em que houver espaço. */
+	void PlaceComparison(const FTransform& LeaderFeet, bool bOnFloor);
+	/** Rótulos sobre as cabeças, e a limpeza se o personagem de comparação sair do mapa. */
+	void UpdateComparison();
+	void DestroyComparison();
+	UTextRenderComponent* CreateLabel();
+	void UpdateLabel(UTextRenderComponent* Label, const APawn& Pawn) const;
+
 	void StartCapture();
 	void UpdateCapture();
 	void StopCapture();
 	void WriteCaptureInfo() const;
+	FCaptureMark DescribeCaptureState() const;
 	void NoteCaptureState();
 	void MarkRecordedSessions();
 	void HandleViewportRendered(FViewport* Viewport);
 	void HandleScreenshotProcessed();
+	void SaveImageInBackground(FViewport& Viewport);
+	void FinishImageWrite();
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<AHMLabZone>> Zones;
@@ -222,6 +302,18 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UHMDebugDrawComponent> FallbackDebugDraw;
 
+	UPROPERTY(Transient)
+	TObjectPtr<APawn> ComparisonPawn;
+
+	UPROPERTY(Transient)
+	TObjectPtr<AHMComparisonController> ComparisonController;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UTextRenderComponent> PlayerLabel;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UTextRenderComponent> ComparisonLabel;
+
 	TWeakObjectPtr<AHMLabZone> CurrentZone;
 	/** Última zona visitada: a câmera fixa continua nela quando o personagem sai. */
 	TWeakObjectPtr<AHMLabZone> ObservationZone;
@@ -232,6 +324,8 @@ private:
 	EHMReviewCamera Camera = EHMReviewCamera::Gameplay;
 	FVector SmoothedTarget = FVector::ZeroVector;
 	double SmoothedYaw = 0.0;
+	/** Lado das câmeras laterais: 1 à direita do jogador, -1 à esquerda. Sempre o oposto ao do personagem de comparação. */
+	double CameraSide = 1.0;
 	bool bCameraNeedsSnap = true;
 	bool bBlendIntoReview = false;
 	FCameraPose CameraPose;
@@ -244,6 +338,10 @@ private:
 	bool bTechnicalVisuals = false;
 	bool bDebugDrawBaseline = false;
 	bool bManualRecording = false;
+	bool bComparisonActive = false;
+	/** A viewport do jogo foi posta em CaptureSize e precisa voltar a acompanhar a janela. */
+	bool bViewportResized = false;
+	EHMLocomotionFeature SelectedFeature = EHMLocomotionFeature::Inertia;
 	/** Nível que o componente tinha (ou recebeu de outro sistema) e nível que o diretor aplicou por último. */
 	EHMTelemetryLevel BaselineLevel = EHMTelemetryLevel::Off;
 	EHMTelemetryLevel AppliedLevel = EHMTelemetryLevel::Off;
@@ -253,6 +351,8 @@ private:
 	bool bImagePending = false;
 	int32 CapturedFrames = 0;
 	int32 SkippedFrames = 0;
+	int32 FailedImages = 0;
+	TArray<TFuture<bool>> ImageWrites;
 	int32 ActiveFrameRate = 0;
 	int32 CaptureFrameLimit = 0;
 	uint64 CaptureStartFrame = 0;
@@ -264,6 +364,4 @@ private:
 	TArray<FString> CapturedSessions;
 	FDelegateHandle ViewportRenderedHandle;
 	FDelegateHandle ScreenshotProcessedHandle;
-	bool bPreviousUseFixedTimeStep = false;
-	double PreviousFixedDeltaTime = 0.0;
 };

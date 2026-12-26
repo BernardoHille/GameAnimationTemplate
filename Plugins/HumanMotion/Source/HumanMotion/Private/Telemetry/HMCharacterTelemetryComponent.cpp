@@ -17,6 +17,7 @@
 #include "GameFramework/WorldSettings.h"
 #include "HAL/PlatformTime.h"
 #include "HumanMotionLog.h"
+#include "Locomotion/HMLocomotionComponent.h"
 #include "Misc/App.h"
 #include "Misc/DateTime.h"
 #include "Misc/EngineVersion.h"
@@ -411,6 +412,7 @@ void UHMCharacterTelemetryComponent::ClearSession()
 	MovementModes.Reset();
 	Metadata.Reset();
 	Samples.Reset();
+	ProceduralSamples.Reset();
 	Events.Reset();
 	CostsMs.Reset();
 	RestartSessionClock();
@@ -487,6 +489,7 @@ TSharedRef<FHMSessionData> UHMCharacterTelemetryComponent::TakeSessionData()
 	const TSharedRef<FHMSessionData> Data = MakeShared<FHMSessionData>();
 	Data->Metadata = MoveTemp(Metadata);
 	Data->Samples = MoveTemp(Samples);
+	Data->ProceduralSamples = MoveTemp(ProceduralSamples);
 	Data->Events = MoveTemp(Events);
 	Data->StancesLeft = LeftFoot.GetStances();
 	Data->StancesRight = RightFoot.GetStances();
@@ -545,6 +548,12 @@ TConstArrayView<FHMTelemetryEvent> UHMCharacterTelemetryComponent::GetEvents() c
 	return FinishedSession.IsValid() ? TConstArrayView<FHMTelemetryEvent>(FinishedSession->Events) : TConstArrayView<FHMTelemetryEvent>(Events);
 }
 
+TConstArrayView<FHMProceduralSample> UHMCharacterTelemetryComponent::GetProceduralSamples() const
+{
+	return FinishedSession.IsValid() ? TConstArrayView<FHMProceduralSample>(FinishedSession->ProceduralSamples)
+		: TConstArrayView<FHMProceduralSample>(ProceduralSamples);
+}
+
 void UHMCharacterTelemetryComponent::WriteEnvironmentMetadata()
 {
 	using namespace HumanMotion::CharacterTelemetry;
@@ -586,10 +595,25 @@ void UHMCharacterTelemetryComponent::WriteSubjectMetadata()
 {
 	using namespace HumanMotion::CharacterTelemetry;
 
-	if (const AActor* Actor = GetObservedActor())
+	const AActor* Actor = GetObservedActor();
+	const UHMLocomotionComponent* Component = Actor ? Actor->FindComponentByClass<UHMLocomotionComponent>() : nullptr;
+	Locomotion = Component;
+	if (Actor)
 	{
 		SubjectClass = Actor->GetClass()->GetPathName();
 		Metadata.Add(TEXT("actorClass"), SubjectClass);
+	}
+	if (Component)
+	{
+		const UHMCharacterLocomotionProfile* Profile = Component->GetProfile();
+		Metadata.Add(TEXT("locomotionProfile"), Profile ? Profile->ProfileName.ToString() : FString(TEXT("None")));
+		Metadata.Add(TEXT("featureMask"), FString::FromInt(Component->GetFeatureMask()));
+	}
+	else
+	{
+		// Se o ator foi trocado durante a sessão, o perfil do anterior não descreve este.
+		Metadata.Remove(TEXT("locomotionProfile"));
+		Metadata.Remove(TEXT("featureMask"));
 	}
 	const USkeletalMeshComponent* MeshComponent = Mesh.Get();
 	if (!MeshComponent)
@@ -917,6 +941,10 @@ void UHMCharacterTelemetryComponent::Record(const FHMFrameSample& Sample)
 			Samples.Reserve(FMath::Min(Samples.Num() + SampleChunk, MaxBufferedSamples));
 		}
 		Samples.Add(Sample);
+		if (const UHMLocomotionComponent* Component = Locomotion.Get())
+		{
+			RecordProcedural(*Component, Sample);
+		}
 	}
 	else if (!bBufferFull)
 	{
@@ -924,6 +952,34 @@ void UHMCharacterTelemetryComponent::Record(const FHMFrameSample& Sample)
 		Metadata.Add(TEXT("samplesTruncatedAt"), FString::SanitizeFloat(Sample.Time));
 		UE_LOG(LogHumanMotionTelemetry, Warning, TEXT("Sessão %s atingiu %d amostras: os pés continuam sendo medidos, mas os frames seguintes não serão guardados."),
 			*SessionId, MaxBufferedSamples);
+	}
+}
+
+void UHMCharacterTelemetryComponent::RecordProcedural(const UHMLocomotionComponent& Component, const FHMFrameSample& Sample)
+{
+	// Acompanha a capacidade de Samples, para também não realocar no meio de um bloco.
+	ProceduralSamples.Reserve(Samples.Max());
+	FHMProceduralSample& Procedural = ProceduralSamples.AddDefaulted_GetRef();
+	Procedural.FrameNumber = Sample.FrameNumber;
+	Procedural.Time = Sample.Time;
+	Procedural.FeatureMask = Component.GetFeatureMask();
+	Procedural.State = Component.GetState();
+	Procedural.ComponentCostMs = Component.GetLastTickCostMs();
+	Procedural.bHasBody = Component.IsPoseLayerInstalled();
+	if (Procedural.bHasBody)
+	{
+		Procedural.Body = Component.GetBodyOutput();
+	}
+
+	// Os metadados guardam um perfil só. Sem este registro, um resumo com dois pareceria ser de um.
+	if (ProceduralSamples.Num() > 1)
+	{
+		const FHMProceduralSample& Previous = ProceduralSamples.Last(1);
+		if (Previous.State.Profile != Procedural.State.Profile || Previous.FeatureMask != Procedural.FeatureMask)
+		{
+			AddEvent(HumanMotion::Events::LocomotionChanged, FString::Printf(TEXT("Perfil %s, funcionalidades %d"),
+				*Procedural.State.Profile.ToString(), Procedural.FeatureMask));
+		}
 	}
 }
 

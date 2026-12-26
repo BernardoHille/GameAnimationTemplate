@@ -6,16 +6,20 @@
 #include "Brushes/SlateColorBrush.h"
 #include "Brushes/SlateRoundedBoxBrush.h"
 #include "Debug/HMDebugHUDWidget.h"
+#include "Locomotion/HMLocomotionTypes.h"
 #include "Telemetry/HMTelemetryTypes.h"
 #include "Widgets/DeclarativeSyntaxSupport.h"
 #include "Widgets/SCompoundWidget.h"
 #include "Widgets/SLeafWidget.h"
 
+class SBorder;
 class SGridPanel;
 class SImage;
 class STextBlock;
 class SVerticalBox;
+class UHMBodyControlComponent;
 class UHMCharacterTelemetryComponent;
+class UHMLocomotionComponent;
 
 /**
  * Gráfico de linha dos últimos segundos de um ou dois sinais. O buffer tem tamanho fixo: amostrar não aloca.
@@ -90,6 +94,10 @@ private:
 struct FHMDebugHUDState
 {
 	const UHMCharacterTelemetryComponent* Telemetry = nullptr;
+	/** Do personagem observado. Nulo no original: a seção de locomoção some. */
+	const UHMLocomotionComponent* Locomotion = nullptr;
+	const UHMBodyControlComponent* BodyControl = nullptr;
+	EHMLocomotionFeature SelectedFeature = EHMLocomotionFeature::Count;
 	double FrameMs = 0.0;
 	FText Zone;
 	FText Test;
@@ -111,6 +119,8 @@ public:
 	void SetHelpVisible(bool bVisible);
 	/** Reconstrói a lista apenas se o conteúdo mudou. */
 	void SetHelpLines(const TArray<FText>& Lines);
+	/** Vazio esconde o aviso. */
+	void SetNotice(const FText& Text);
 
 	void PushSample(const FHMFrameSample& Sample);
 	void ClearHistory();
@@ -142,6 +152,20 @@ private:
 		Camera,
 		TimeScale,
 		CollectionCost,
+		LayerProfile,
+		LayerGait,
+		LayerSpeed,
+		LayerAcceleration,
+		LayerBraking,
+		LayerLastStop,
+		LayerLean,
+		LayerPelvis,
+		LayerEffort,
+		LayerBreath,
+		LayerComponentCost,
+		LayerNodeCost,
+		LayerControls,
+		LayerFeatures,
 		Count
 	};
 
@@ -165,12 +189,42 @@ private:
 		FCell SoleHeight;
 	};
 
+	/** Um pé segundo o nó de pose. */
+	struct FLayerFootCells
+	{
+		FCell Support;
+		FCell Lift;
+	};
+
+	struct FControlCells
+	{
+		TSharedPtr<SWidget> Row;
+		FCell Label;
+		FCell Detail;
+	};
+
+	struct FFeatureCells
+	{
+		TSharedPtr<SBorder> Row;
+		TSharedPtr<SImage> Dot;
+		FCell State;
+	};
+
+	static constexpr int32 NumFeatures = static_cast<int32>(EHMLocomotionFeature::Count);
+	/** Mais do que isto ao mesmo tempo é raro, e a contagem total continua visível. */
+	static constexpr int32 MaxShownControls = 4;
+
 	TSharedRef<SWidget> BuildStrip();
 	TSharedRef<SWidget> BuildPanel();
 	TSharedRef<SWidget> BuildMovementSection();
 	TSharedRef<SWidget> BuildFeetSection();
 	TSharedRef<SWidget> BuildAnimationSection();
+	TSharedRef<SWidget> BuildLocomotionPanel();
+	TSharedRef<SWidget> BuildLayerSection();
+	TSharedRef<SWidget> BuildControlsSection();
+	TSharedRef<SWidget> BuildFeaturesSection();
 	TSharedRef<SWidget> BuildHelp();
+	TSharedRef<SWidget> BuildNotice();
 
 	TSharedRef<SWidget> MakeRow(EValue Value, const TCHAR* Label, int32 MaxChars = 24);
 	TSharedRef<SWidget> MakeFeetRow(const TCHAR* Label, const TSharedRef<SWidget>& Left, const TSharedRef<SWidget>& Right);
@@ -186,6 +240,9 @@ private:
 	void RefreshPanel(const FHMDebugHUDState& State, const FHMFrameSample* Sample);
 	void RefreshMovement(const FHMFrameSample& Sample);
 	void RefreshAnimation(const FHMFrameSample& Sample);
+	void RefreshLocomotion(const UHMLocomotionComponent& Component);
+	void RefreshControls(const UHMBodyControlComponent* Component);
+	void RefreshFeatures(const UHMLocomotionComponent& Component, EHMLocomotionFeature Selected);
 	void RefreshFoot(const FHMFrameSample& Sample, bool bLeft, FFootCells& Cells) const;
 
 	FSlateRoundedBoxBrush PanelBrush;
@@ -198,12 +255,14 @@ private:
 	TSharedPtr<SWidget> StripTelemetry;
 	TSharedPtr<SWidget> StripNoTelemetry;
 	TSharedPtr<SWidget> StripRecording;
+	TSharedPtr<SWidget> StripProfile;
 	FCell StripFps;
 	FCell StripFrameTime;
 	FCell StripSpeed;
 	FCell StripSpeedKmh;
 	FCell StripLocomotion;
 	FCell StripSessionTime;
+	FCell StripProfileName;
 	FFootCells StripFeet[2];
 
 	TSharedPtr<SWidget> Panel;
@@ -216,7 +275,15 @@ private:
 	TSharedPtr<SHMSparkline> SpeedGraph;
 	TSharedPtr<SHMSparkline> SlideGraph;
 
+	TSharedPtr<SWidget> LocomotionPanel;
+	FLayerFootCells LayerFeet[2];
+	FControlCells ControlCells[MaxShownControls];
+	FFeatureCells FeatureCells[NumFeatures];
+
 	TSharedPtr<SWidget> Help;
 	TSharedPtr<SGridPanel> HelpGrid;
 	TArray<FString> ShownHelpLines;
+
+	TSharedPtr<SWidget> NoticeBox;
+	FCell Notice;
 };

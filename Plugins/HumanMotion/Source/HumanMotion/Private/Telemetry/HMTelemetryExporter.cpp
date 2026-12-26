@@ -41,6 +41,15 @@ namespace HumanMotion::TelemetryExporterPrivate
 		TEXT("contact_r,in_contact_r,contact_source_r,slide_r,audit_slide_r,slide_state_r,")
 		TEXT("stance_path_r,stance_drift_r,stance_time_r,sole_height_r");
 
+	// Nenhum nome repete os de frames.csv além de frame e time_s: os dois arquivos podem ser unidos sem renomear colunas.
+	constexpr TCHAR ProceduralHeader[] =
+		TEXT("frame,time_s,profile,passthrough,feature_mask,requested_gait,input_magnitude,has_input,target_speed,current_speed,")
+		TEXT("body_accel_forward,body_accel_right,body_accel_up,turn_rate,turn_angle,grounded,braking,predicted_stop_distance,")
+		TEXT("braking_deceleration,stop_matched,last_stop_distance,last_stop_time,stair_alpha,path_slope,effort,breath,")
+		TEXT("breath_period,idle_time,component_cost_ms,lean_lateral,lean_forward,posture_correction,pelvis_offset_forward,")
+		TEXT("pelvis_offset_right,pelvis_offset_up,foot_lift_l,foot_lift_r,node_contact_l,node_contact_r,breathing_angle,")
+		TEXT("active_controls,node_cost_ms,foot_slide_l,foot_slide_r");
+
 	constexpr TCHAR StancesHeader[] =
 		TEXT("foot,start_s,duration_s,path_cm,net_drift_cm,max_drift_cm,max_speed_cm_s,samples,end_reason");
 
@@ -82,6 +91,17 @@ namespace HumanMotion::TelemetryExporterPrivate
 		case EHMLocomotionType::CrouchMove: return TEXT("CrouchMove");
 		case EHMLocomotionType::InAir: return TEXT("InAir");
 		case EHMLocomotionType::Scripted: return TEXT("Scripted");
+		}
+		return TEXT("");
+	}
+
+	const TCHAR* ToText(EHMGait Value)
+	{
+		switch (Value)
+		{
+		case EHMGait::Walk: return TEXT("Walk");
+		case EHMGait::Run: return TEXT("Run");
+		case EHMGait::Sprint: return TEXT("Sprint");
 		}
 		return TEXT("");
 	}
@@ -427,6 +447,66 @@ namespace HumanMotion::TelemetryExporterPrivate
 		Csv.EndRow();
 	}
 
+	void WriteProcedural(FCsvWriter& Csv, const FHMProceduralSample& Sample)
+	{
+		const FHMLocomotionState& State = Sample.State;
+		const FHMBodyMechanicsOutput& Body = Sample.Body;
+		const bool bHasBody = Sample.bHasBody;
+		// Duração zero = nenhuma parada terminou ainda. O ciclo respiratório também só existe depois do primeiro cálculo.
+		const bool bHasStop = State.LastStopTime > 0.0f;
+		const bool bHasBreath = State.BreathPeriod > 0.0f;
+
+		Csv.Integer(Sample.FrameNumber);
+		Csv.Number(Sample.Time, TimeDecimals);
+		Csv.Name(State.Profile);
+		Csv.Boolean(State.bPassthrough);
+		Csv.Integer(Sample.FeatureMask);
+		Csv.Text(ToText(State.Gait));
+		Csv.Number(State.InputMagnitude);
+		Csv.Boolean(State.bHasInput);
+		Csv.Number(State.DesiredSpeed);
+		Csv.Number(State.CurrentSpeed);
+		Csv.VectorIf(true, State.LocalAcceleration);
+		Csv.Number(State.TurnRate);
+		Csv.Number(State.TurnAngle);
+		Csv.Boolean(State.bGrounded);
+		Csv.Boolean(State.bBraking);
+		Csv.Number(State.PredictedStopDistance);
+		Csv.Number(State.BrakingDeceleration);
+		Csv.Boolean(State.bStopMatched);
+		Csv.NumberIf(bHasStop, State.LastStopDistance);
+		Csv.NumberIf(bHasStop, State.LastStopTime, TimeDecimals);
+		Csv.Number(State.StairAlpha);
+		Csv.Number(State.PathSlope);
+		Csv.Number(State.Effort);
+		Csv.Number(State.Breath);
+		Csv.NumberIf(bHasBreath, State.BreathPeriod);
+		Csv.Number(State.IdleTime);
+		Csv.Number(Sample.ComponentCostMs, TimeDecimals);
+
+		Csv.NumberIf(bHasBody, Body.LeanLateral);
+		Csv.NumberIf(bHasBody, Body.LeanForward);
+		Csv.NumberIf(bHasBody, Body.PostureCorrection);
+		Csv.VectorIf(bHasBody, Body.PelvisOffset);
+		Csv.NumberIf(bHasBody, Body.LeftFootLift);
+		Csv.NumberIf(bHasBody, Body.RightFootLift);
+		Csv.NumberIf(bHasBody, Body.LeftContact);
+		Csv.NumberIf(bHasBody, Body.RightContact);
+		Csv.NumberIf(bHasBody, Body.BreathingAngle);
+		if (bHasBody)
+		{
+			Csv.Integer(Body.ActiveControls);
+		}
+		else
+		{
+			Csv.Empty();
+		}
+		Csv.NumberIf(bHasBody, Body.CostMs, TimeDecimals);
+		Csv.NumberIf(bHasBody, Body.LeftFootSlide);
+		Csv.NumberIf(bHasBody, Body.RightFootSlide);
+		Csv.EndRow();
+	}
+
 	void WriteStances(FCsvWriter& Csv, const TCHAR* FootName, const TArray<FHMFootStance>& Stances)
 	{
 		for (const FHMFootStance& Stance : Stances)
@@ -506,6 +586,10 @@ namespace HumanMotion::TelemetryExporterPrivate
 		bool bSaved = Json::SaveAtomically(FHMTelemetryExporter::BuildFramesCsv(Session), Directory / TEXT("frames.csv"));
 		bSaved &= Json::SaveAtomically(FHMTelemetryExporter::BuildStancesCsv(Session), Directory / TEXT("stances.csv"));
 		bSaved &= Json::SaveAtomically(FHMTelemetryExporter::BuildEventsCsv(Session), Directory / TEXT("events.csv"));
+		if (!Session.ProceduralSamples.IsEmpty())
+		{
+			bSaved &= Json::SaveAtomically(FHMTelemetryExporter::BuildProceduralCsv(Session), Directory / TEXT("procedural.csv"));
+		}
 		bSaved &= Json::SaveAtomically(FHMTelemetryExporter::BuildSessionJson(Session), Directory / TEXT("session.json"));
 
 		if (bSaved)
@@ -576,6 +660,18 @@ FString FHMTelemetryExporter::BuildFramesCsv(const FHMSessionData& Session)
 	for (const FHMFrameSample& Sample : Session.Samples)
 	{
 		WriteFrame(Csv, Sample);
+	}
+	return Csv.Finish();
+}
+
+FString FHMTelemetryExporter::BuildProceduralCsv(const FHMSessionData& Session)
+{
+	using namespace HumanMotion::TelemetryExporterPrivate;
+
+	FCsvWriter Csv(ProceduralHeader, CountColumns(ProceduralHeader), Session.ProceduralSamples.Num(), 320);
+	for (const FHMProceduralSample& Sample : Session.ProceduralSamples)
+	{
+		WriteProcedural(Csv, Sample);
 	}
 	return Csv.Finish();
 }

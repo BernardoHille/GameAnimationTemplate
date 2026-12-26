@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Locomotion/HMLocomotionTypes.h"
 #include "Telemetry/HMFootSlideAnalyzer.h"
 #include "HMTelemetryTypes.generated.h"
 
@@ -275,6 +276,42 @@ struct HUMANMOTION_API FHMFrameSample
 	bool Has(EHMDataField Field) const { return EnumHasAllFlags(Available, Field); }
 };
 
+/**
+ * O que a locomoção do HumanMotion decidiu no mesmo quadro de uma FHMFrameSample. Só existe se o ator observado tiver um
+ * UHMLocomotionComponent: separada da amostra comum para que sessões do personagem original continuem iguais às antigas.
+ */
+USTRUCT(BlueprintType)
+struct HUMANMOTION_API FHMProceduralSample
+{
+	GENERATED_BODY()
+
+	/** O mesmo da FHMFrameSample correspondente. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Procedural")
+	int64 FrameNumber = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Procedural")
+	double Time = 0.0;
+
+	/** Funcionalidades ligadas. Bit = valor de EHMLocomotionFeature. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Procedural")
+	int32 FeatureMask = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Procedural")
+	FHMLocomotionState State;
+
+	/** Custo do componente de locomoção na game thread. ms. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Procedural")
+	float ComponentCostMs = 0.0f;
+
+	/** Falso se o nó de pose não está instalado na malha: os zeros de Body não são medidas. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Procedural")
+	bool bHasBody = false;
+
+	/** O nó devolve o resultado no quadro seguinte: estes valores descrevem a pose do quadro ANTERIOR a FrameNumber. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Procedural")
+	FHMBodyMechanicsOutput Body;
+};
+
 /** Marcador na linha do tempo da sessão (entrada aplicada, solta, teleporte, ocorrência anormal). */
 USTRUCT(BlueprintType)
 struct HUMANMOTION_API FHMTelemetryEvent
@@ -299,6 +336,8 @@ namespace HumanMotion::Events
 	inline const FName DirectionChange(TEXT("DirectionChange"));
 	inline const FName Teleport(TEXT("Teleport"));
 	inline const FName Anomaly(TEXT("Anomaly"));
+	/** O perfil ou as funcionalidades da locomoção mudaram durante a sessão. */
+	inline const FName LocomotionChanged(TEXT("LocomotionChanged"));
 }
 
 /** Métrica escalar que pode não existir. */

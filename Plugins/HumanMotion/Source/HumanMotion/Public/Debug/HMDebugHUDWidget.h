@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
+#include "Locomotion/HMLocomotionTypes.h"
 #include "HMDebugHUDWidget.generated.h"
 
 class SDPIScaler;
@@ -56,6 +57,14 @@ public:
 
 	UHMCharacterTelemetryComponent* GetTelemetry() const { return Telemetry.Get(); }
 
+	/** Mensagem curta em qualquer modo, inclusive Hidden: a resposta a uma tecla. Uma nova substitui a anterior. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|HUD")
+	void ShowNotice(const FText& Text, float Seconds = 2.5f);
+
+	/** Nome da funcionalidade como aparece na interface. */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|HUD")
+	static FText GetFeatureName(EHMLocomotionFeature Feature);
+
 	/** Textos definidos por quem controla o laboratório ou o teste. */
 	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
 	FText ZoneName;
@@ -68,6 +77,10 @@ public:
 
 	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
 	float TimeScale = 1.0f;
+
+	/** Linha destacada na lista de funcionalidades da locomoção. Count = nenhuma. */
+	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
+	EHMLocomotionFeature SelectedFeature = EHMLocomotionFeature::Count;
 
 	/** Linhas "tecla<TAB>descrição" do painel de ajuda. */
 	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
@@ -95,4 +108,6 @@ private:
 	double SmoothedFrameMs = 0.0;
 	/** Relógio de parede do tick anterior; 0 = sem referência. */
 	double LastTickSeconds = 0.0;
+	/** Relógio de parede em que o aviso some; 0 = não há aviso. */
+	double NoticeEndSeconds = 0.0;
 };
