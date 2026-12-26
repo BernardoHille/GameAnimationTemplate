@@ -4,8 +4,12 @@
 
 #include "BodyControl/HMBodyControlComponent.h"
 #include "Debug/SHMDebugHUD.h"
+#include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "HAL/PlatformTime.h"
+#include "Interaction/HMInteractionComponent.h"
+#include "Interaction/HMReachComponent.h"
+#include "Interaction/HMSpatialAwarenessComponent.h"
 #include "Locomotion/HMLocomotionComponent.h"
 #include "Telemetry/HMCharacterTelemetryComponent.h"
 #include "Widgets/Layout/SDPIScaler.h"
@@ -22,6 +26,8 @@ namespace HumanMotion::DebugHUDWidgetPrivate
 	constexpr double SmoothingSeconds = 0.4;
 	/** Intervalo que indica interrupção (ponto de parada, janela oculta), não um quadro lento. s. */
 	constexpr double MaxFrameSeconds = 1.0;
+	/** Quanto o resultado de uma interação fica na linha de aviso. s. */
+	constexpr double OutcomeSeconds = 2.5;
 }
 
 UHMDebugHUDWidget::UHMDebugHUDWidget(const FObjectInitializer& ObjectInitializer)
@@ -67,6 +73,8 @@ void UHMDebugHUDWidget::SetTelemetry(UHMCharacterTelemetryComponent* InTelemetry
 	}
 	ReleaseSampleBinding();
 	Telemetry = InTelemetry;
+	SeenOutcomeId = 0;
+	OutcomeEndSeconds = 0.0;
 	UpdateSampleBinding();
 	RefreshText();
 }
@@ -97,6 +105,30 @@ FText UHMDebugHUDWidget::GetFeatureName(EHMLocomotionFeature Feature)
 	case EHMLocomotionFeature::BodyControl: return LOCTEXT("FeatureBodyControl", "Controle corporal");
 	case EHMLocomotionFeature::MotionMatching: return LOCTEXT("FeatureMotionMatching", "Bancos e misturas do perfil");
 	case EHMLocomotionFeature::Count:
+	default: return FText::GetEmpty();
+	}
+}
+
+FText UHMDebugHUDWidget::GetApproachModeName(EHMApproachMode ApproachMode)
+{
+	switch (ApproachMode)
+	{
+	case EHMApproachMode::Manual: return LOCTEXT("ApproachManual", "manual");
+	case EHMApproachMode::Assisted: return LOCTEXT("ApproachAssisted", "assistido");
+	case EHMApproachMode::Automatic: return LOCTEXT("ApproachAutomatic", "automático");
+	default: return FText::GetEmpty();
+	}
+}
+
+FText UHMDebugHUDWidget::GetHandRuleName(EHMHandRule HandRule)
+{
+	switch (HandRule)
+	{
+	case EHMHandRule::Any: return LOCTEXT("HandAny", "automática");
+	case EHMHandRule::PreferLeft: return LOCTEXT("HandPreferLeft", "de preferência a esquerda");
+	case EHMHandRule::PreferRight: return LOCTEXT("HandPreferRight", "de preferência a direita");
+	case EHMHandRule::OnlyLeft: return LOCTEXT("HandOnlyLeft", "só a esquerda");
+	case EHMHandRule::OnlyRight: return LOCTEXT("HandOnlyRight", "só a direita");
 	default: return FText::GetEmpty();
 	}
 }
@@ -135,6 +167,27 @@ void UHMDebugHUDWidget::HandleSample(const FHMFrameSample& Sample)
 	}
 }
 
+bool UHMDebugHUDWidget::UpdateOutcome(const UHMInteractionComponent* Interaction)
+{
+	using namespace HumanMotion::DebugHUDWidgetPrivate;
+
+	const UWorld* World = Interaction ? Interaction->GetWorld() : nullptr;
+	if (!World || Interaction->GetRecord().Id == 0 || Interaction->IsInteracting())
+	{
+		return false;
+	}
+	const FHMInteractionRecord& Record = Interaction->GetRecord();
+	const double NowSeconds = FPlatformTime::Seconds();
+	if (Record.Id != SeenOutcomeId)
+	{
+		SeenOutcomeId = Record.Id;
+		// Com o HUD escondido ninguém o viu acabar: se já faz tempo, não é mais notícia.
+		const double Age = World->GetTimeSeconds() - (Record.StartTime + Record.Elapsed);
+		OutcomeEndSeconds = Age < OutcomeSeconds ? NowSeconds + OutcomeSeconds : 0.0;
+	}
+	return NowSeconds < OutcomeEndSeconds;
+}
+
 void UHMDebugHUDWidget::RefreshText()
 {
 	SinceRefresh = 0.0;
@@ -153,7 +206,13 @@ void UHMDebugHUDWidget::RefreshText()
 	{
 		State.Locomotion = Observed->FindComponentByClass<UHMLocomotionComponent>();
 		State.BodyControl = Observed->FindComponentByClass<UHMBodyControlComponent>();
+		State.Interaction = Observed->FindComponentByClass<UHMInteractionComponent>();
+		State.Reach = Observed->FindComponentByClass<UHMReachComponent>();
+		State.Awareness = Observed->FindComponentByClass<UHMSpatialAwarenessComponent>();
 	}
+	State.InteractKey = InteractKey;
+	State.CancelKey = CancelKey;
+	State.bShowOutcome = UpdateOutcome(State.Interaction);
 	State.SelectedFeature = SelectedFeature;
 	State.FrameMs = SmoothedFrameMs;
 	State.Zone = ZoneName;

@@ -4,12 +4,14 @@
 
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
+#include "Interaction/HMReachTypes.h"
 #include "Locomotion/HMLocomotionTypes.h"
 #include "HMDebugHUDWidget.generated.h"
 
 class SDPIScaler;
 class SHMDebugHUD;
 class UHMCharacterTelemetryComponent;
+class UHMInteractionComponent;
 struct FHMFrameSample;
 
 UENUM(BlueprintType)
@@ -28,6 +30,7 @@ enum class EHMHUDMode : uint8
 /**
  * HUD de diagnóstico. O layout é Slate nativo, então funciona sem asset; um Widget Blueprint filho pode acrescentar
  * elementos por cima. Atualiza o texto a 10 Hz e só lê a telemetria: escondê-lo não muda nada na locomoção.
+ * Em qualquer modo menos Hidden, uma linha embaixo diz o que o personagem pode fazer com o alvo da vez.
  */
 UCLASS(Blueprintable)
 class HUMANMOTION_API UHMDebugHUDWidget : public UUserWidget
@@ -65,6 +68,12 @@ public:
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|HUD")
 	static FText GetFeatureName(EHMLocomotionFeature Feature);
 
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|HUD")
+	static FText GetApproachModeName(EHMApproachMode ApproachMode);
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|HUD")
+	static FText GetHandRuleName(EHMHandRule HandRule);
+
 	/** Textos definidos por quem controla o laboratório ou o teste. */
 	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
 	FText ZoneName;
@@ -77,6 +86,13 @@ public:
 
 	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
 	float TimeScale = 1.0f;
+
+	/** Teclas citadas na linha da interação, por quem as registrou. Vazio = a linha só diz o que é possível. */
+	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
+	FText InteractKey;
+
+	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
+	FText CancelKey;
 
 	/** Linha destacada na lista de funcionalidades da locomoção. Count = nenhuma. */
 	UPROPERTY(BlueprintReadWrite, Category = "HumanMotion|HUD")
@@ -97,6 +113,8 @@ private:
 	void ReleaseSampleBinding();
 	void HandleSample(const FHMFrameSample& Sample);
 	void RefreshText();
+	/** Verdadeiro por um tempo depois que um pedido termina. */
+	bool UpdateOutcome(const UHMInteractionComponent* Interaction);
 
 	TSharedPtr<SHMDebugHUD> HUDWidget;
 	TSharedPtr<SDPIScaler> Scaler;
@@ -110,4 +128,7 @@ private:
 	double LastTickSeconds = 0.0;
 	/** Relógio de parede em que o aviso some; 0 = não há aviso. */
 	double NoticeEndSeconds = 0.0;
+	/** Último pedido cujo resultado já foi visto, e o relógio de parede em que ele some. */
+	int32 SeenOutcomeId = 0;
+	double OutcomeEndSeconds = 0.0;
 };

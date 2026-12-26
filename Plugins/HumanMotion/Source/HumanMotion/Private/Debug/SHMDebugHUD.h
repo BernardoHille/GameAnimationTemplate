@@ -19,7 +19,10 @@ class STextBlock;
 class SVerticalBox;
 class UHMBodyControlComponent;
 class UHMCharacterTelemetryComponent;
+class UHMInteractionComponent;
 class UHMLocomotionComponent;
+class UHMReachComponent;
+class UHMSpatialAwarenessComponent;
 
 /**
  * Gráfico de linha dos últimos segundos de um ou dois sinais. O buffer tem tamanho fixo: amostrar não aloca.
@@ -97,12 +100,23 @@ struct FHMDebugHUDState
 	/** Do personagem observado. Nulo no original: a seção de locomoção some. */
 	const UHMLocomotionComponent* Locomotion = nullptr;
 	const UHMBodyControlComponent* BodyControl = nullptr;
+	/** Os três existem juntos. Sem eles, a seção de interação e a linha de aviso somem. */
+	const UHMInteractionComponent* Interaction = nullptr;
+	const UHMReachComponent* Reach = nullptr;
+	const UHMSpatialAwarenessComponent* Awareness = nullptr;
+	/** Teclas citadas na linha de aviso. Vazio = nenhuma é citada. */
+	FText InteractKey;
+	FText CancelKey;
+	/** O último pedido terminou há pouco: a linha de aviso diz como. */
+	bool bShowOutcome = false;
 	EHMLocomotionFeature SelectedFeature = EHMLocomotionFeature::Count;
 	double FrameMs = 0.0;
 	FText Zone;
 	FText Test;
 	FText Camera;
 	float TimeScale = 1.0f;
+
+	bool HasInteraction() const { return Interaction && Reach && Awareness; }
 };
 
 /** Layout nativo do HUD de diagnóstico. Só recebe dados; quem decide quando atualizar é UHMDebugHUDWidget. */
@@ -166,6 +180,23 @@ private:
 		LayerNodeCost,
 		LayerControls,
 		LayerFeatures,
+		InteractionMode,
+		InteractionStyle,
+		InteractionTarget,
+		InteractionClass,
+		InteractionReason,
+		InteractionState,
+		InteractionHand,
+		InteractionEffort,
+		InteractionError,
+		InteractionBalance,
+		InteractionLast,
+		InteractionCandidates,
+		InteractionQueries,
+		AwarenessCost,
+		ReachCost,
+		InteractionCost,
+		PlanCost,
 		Count
 	};
 
@@ -222,9 +253,12 @@ private:
 	TSharedRef<SWidget> BuildLocomotionPanel();
 	TSharedRef<SWidget> BuildLayerSection();
 	TSharedRef<SWidget> BuildControlsSection();
+	/** Com a linha divisória que a separa da seguinte, para as duas sumirem juntas. */
+	TSharedRef<SWidget> BuildInteractionSection();
 	TSharedRef<SWidget> BuildFeaturesSection();
 	TSharedRef<SWidget> BuildHelp();
 	TSharedRef<SWidget> BuildNotice();
+	TSharedRef<SWidget> BuildPrompt();
 
 	TSharedRef<SWidget> MakeRow(EValue Value, const TCHAR* Label, int32 MaxChars = 24);
 	TSharedRef<SWidget> MakeFeetRow(const TCHAR* Label, const TSharedRef<SWidget>& Left, const TSharedRef<SWidget>& Right);
@@ -242,6 +276,7 @@ private:
 	void RefreshAnimation(const FHMFrameSample& Sample);
 	void RefreshLocomotion(const UHMLocomotionComponent& Component);
 	void RefreshControls(const UHMBodyControlComponent* Component);
+	void RefreshInteraction(const FHMDebugHUDState& State);
 	void RefreshFeatures(const UHMLocomotionComponent& Component, EHMLocomotionFeature Selected);
 	void RefreshFoot(const FHMFrameSample& Sample, bool bLeft, FFootCells& Cells) const;
 
@@ -278,6 +313,7 @@ private:
 	TSharedPtr<SWidget> LocomotionPanel;
 	FLayerFootCells LayerFeet[2];
 	FControlCells ControlCells[MaxShownControls];
+	TSharedPtr<SWidget> InteractionSection;
 	FFeatureCells FeatureCells[NumFeatures];
 
 	TSharedPtr<SWidget> Help;
@@ -286,4 +322,8 @@ private:
 
 	TSharedPtr<SWidget> NoticeBox;
 	FCell Notice;
+
+	/** O que dá para fazer agora com o alvo, longe do painel de diagnóstico. */
+	TSharedPtr<SWidget> PromptBox;
+	FCell Prompt;
 };

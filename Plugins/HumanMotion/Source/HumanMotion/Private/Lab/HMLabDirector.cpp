@@ -16,6 +16,7 @@
 #include "Containers/Ticker.h"
 #include "Debug/HMDebugDrawComponent.h"
 #include "Debug/HMDebugHUDWidget.h"
+#include "Debug/HMInteractionDebugComponent.h"
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "Engine/Engine.h"
@@ -39,9 +40,14 @@
 #include "InputCoreTypes.h"
 #include "InputMappingContext.h"
 #include "InputTriggers.h"
+#include "Interaction/HMInteractionComponent.h"
+#include "Interaction/HMInteractionTargetComponent.h"
+#include "Interaction/HMReachComponent.h"
+#include "Interaction/HMSpatialAwarenessComponent.h"
 #include "Kismet/GameplayStatics.h"
 #include "Lab/HMComparisonController.h"
 #include "Lab/HMLabZone.h"
+#include "Lab/HMTouchTarget.h"
 #include "Locomotion/HMLocomotionComponent.h"
 #include "Misc/App.h"
 #include "Misc/DateTime.h"
@@ -205,6 +211,7 @@ namespace HumanMotion::LabDirectorPrivate
 		{
 			Movement->StopMovementImmediately();
 		}
+		AHMLabDirector::AlignBody(Pawn);
 		if (UHMLocomotionComponent* Locomotion = Pawn.FindComponentByClass<UHMLocomotionComponent>())
 		{
 			// Molas, cansaço e a frenagem em curso pertencem ao lugar de onde ele saiu.
@@ -473,6 +480,17 @@ void AHMLabDirector::CreateInput()
 	AddKey(EKeys::Y, [this]() { ToggleSelectedFeature(); });
 	AddKey(EKeys::B, [this]() { ToggleBodyControlDemo(); });
 	AddKey(EKeys::G, [this]() { ToggleComparison(); });
+	MappingContext->MapKey(AddKey(EKeys::F, [this]() { Interact(); }), EKeys::Gamepad_DPad_Up);
+	MappingContext->MapKey(AddKey(EKeys::X, [this]() { CancelInteraction(); }), EKeys::Gamepad_DPad_Down);
+	AddKey(EKeys::Z, [this]() { CycleApproachMode(); });
+	AddKey(EKeys::Period, [this]() { CycleHand(); });
+	AddKey(EKeys::Q, [this]() { CycleReachProfile(); });
+	AddKey(EKeys::Comma, [this]() { CycleInteractionView(); });
+	if (HUD)
+	{
+		HUD->InteractKey = EKeys::F.GetDisplayName();
+		HUD->CancelKey = EKeys::X.GetDisplayName();
+	}
 
 	EnsureMappingContext();
 	EnableInput(Controller);
@@ -557,6 +575,7 @@ void AHMLabDirector::ConfigurePawn(APawn* Pawn)
 	}
 	PawnDebugDraw->SetTelemetry(PawnTelemetry);
 	PawnDebugDraw->SetDrawEnabled(bTechnicalVisuals);
+	ConfigureInteraction(*Pawn);
 
 	if (HUD)
 	{
@@ -580,6 +599,12 @@ void AHMLabDirector::ReleasePawn()
 		if (BodyControl && BodyControl->HasBegunPlay() && BodyControl->IsRightArmDemoActive())
 		{
 			BodyControl->ToggleRightArmDemo();
+		}
+		UHMInteractionComponent* Interaction = Pawn->FindComponentByClass<UHMInteractionComponent>();
+		if (Interaction && Interaction->HasBegunPlay())
+		{
+			// Quem fica para trás solta o objeto e a vaga nele.
+			Interaction->Interrupt();
 		}
 	}
 
@@ -606,12 +631,72 @@ void AHMLabDirector::ReleasePawn()
 		Draw->SetDrawEnabled(bDebugDrawBaseline);
 	}
 	DebugDraw.Reset();
+	ReleaseInteraction();
 
 	if (HUD)
 	{
 		HUD->SetTelemetry(nullptr);
 	}
 	ConfiguredPawn.Reset();
+}
+
+void AHMLabDirector::ConfigureInteraction(APawn& Pawn)
+{
+	if (!Pawn.FindComponentByClass<UHMInteractionComponent>())
+	{
+		return;
+	}
+	UHMInteractionDebugComponent* Debug = Pawn.FindComponentByClass<UHMInteractionDebugComponent>();
+	if (!Debug)
+	{
+		if (!FallbackInteractionDebug)
+		{
+			FallbackInteractionDebug = NewObject<UHMInteractionDebugComponent>(this, NAME_None, RF_Transient);
+			FallbackInteractionDebug->RegisterComponent();
+		}
+		FallbackInteractionDebug->SetCharacter(&Pawn);
+		Debug = FallbackInteractionDebug;
+	}
+	InteractionDebug = Debug;
+	InteractionDrawBaseline = Debug->GetDrawFlags();
+	if (!bInitialized)
+	{
+		InteractionDrawFlags = InteractionDrawBaseline;
+	}
+	Debug->SetDrawFlags(InteractionDrawFlags);
+
+	Awareness = Pawn.FindComponentByClass<UHMSpatialAwarenessComponent>();
+	if (Awareness.IsValid())
+	{
+		Awareness->OnSelectionChanged.AddUniqueDynamic(this, &AHMLabDirector::HandleSelectionChanged);
+		HighlightTarget(Awareness->GetSelected());
+	}
+}
+
+void AHMLabDirector::ReleaseInteraction()
+{
+	UHMInteractionDebugComponent* Debug = InteractionDebug.Get();
+	if (Debug && Debug->HasBegunPlay())
+	{
+		Debug->SetDrawFlags(InteractionDrawBaseline);
+		if (Debug == FallbackInteractionDebug)
+		{
+			Debug->SetCharacter(nullptr);
+		}
+	}
+	InteractionDebug.Reset();
+
+	if (UHMSpatialAwarenessComponent* Source = Awareness.Get())
+	{
+		Source->OnSelectionChanged.RemoveDynamic(this, &AHMLabDirector::HandleSelectionChanged);
+	}
+	Awareness.Reset();
+	const UWorld* World = GetWorld();
+	if (World && !World->bIsTearingDown)
+	{
+		HighlightTarget(FHMInteractionPointRef());
+	}
+	HighlightedTarget.Reset();
 }
 
 void AHMLabDirector::UpdateTelemetryLevel()
@@ -750,6 +835,11 @@ bool AHMLabDirector::TeleportPlayer(const FTransform& FeetTransform)
 		return false;
 	}
 
+	if (UHMInteractionComponent* Interaction = GetInteraction())
+	{
+		// O alvo ficou para trás: o braço apontaria para ele do outro lado do mapa. Também numa interação que o jogador não pode cancelar.
+		Interaction->Interrupt();
+	}
 	if (UHMCharacterTelemetryComponent* Component = Telemetry.Get())
 	{
 		Component->NotifyTeleport();
@@ -769,6 +859,20 @@ bool AHMLabDirector::TeleportPlayer(const FTransform& FeetTransform)
 	LastPoint = FeetTransform;
 	bCameraNeedsSnap = true;
 	return true;
+}
+
+void AHMLabDirector::AlignBody(APawn& Pawn)
+{
+	const ACharacter* Character = Cast<ACharacter>(&Pawn);
+	USkeletalMeshComponent* Mesh = Character ? Character->GetMesh() : nullptr;
+	if (UAnimInstance* Instance = Mesh ? Mesh->GetAnimInstance() : nullptr)
+	{
+		if (Mesh->IsRunningParallelEvaluation())
+		{
+			Mesh->HandleExistingParallelEvaluationTask(true, true);
+		}
+		Instance->InitializeAnimation();
+	}
 }
 
 // --- Câmeras ---
@@ -1159,6 +1263,12 @@ void AHMLabDirector::RefreshHelpLines()
 	Lines.Add(MakeHelpLine(TEXT("G"), ComparisonPawnClass.IsNull()
 		? LOCTEXT("HelpComparisonUnavailable", "Personagem de comparação (sem classe definida)")
 		: LOCTEXT("HelpComparison", "Personagem de comparação, com as mesmas entradas")));
+	Lines.Add(MakeHelpLine(TEXT("F"), LOCTEXT("HelpInteract", "Tocar o alvo ou soltar (no controle, direcional para cima)")));
+	Lines.Add(MakeHelpLine(TEXT("X"), LOCTEXT("HelpCancel", "Cancelar a interação (no controle, direcional para baixo)")));
+	Lines.Add(MakeHelpLine(TEXT("Z"), LOCTEXT("HelpApproach", "Modo de aproximação: manual / assistido / automático")));
+	Lines.Add(MakeHelpLine(TEXT("."), LOCTEXT("HelpHand", "Mão: automática / esquerda / direita")));
+	Lines.Add(MakeHelpLine(TEXT("Q"), LOCTEXT("HelpReachProfile", "Próximo estilo de alcance")));
+	Lines.Add(MakeHelpLine(TEXT(","), LOCTEXT("HelpInteractionView", "Próxima vista dos visuais da interação")));
 	Lines.Add(MakeHelpLine(TEXT("H"), LOCTEXT("HelpHelp", "Mostrar ou ocultar esta ajuda")));
 	Lines.Add(MakeHelpLine(FString(), LOCTEXT("HelpCharacter", "Os controles do próprio personagem continuam ativos.")));
 	Lines.Add(MakeHelpLine(FString(), LOCTEXT("HelpMovement", "Em qualquer câmera, andar é relativo à direção de controle do jogo.")));
@@ -1262,6 +1372,170 @@ void AHMLabDirector::ToggleBodyControlDemo()
 			? LOCTEXT("ArmDemoOff", "Demonstração do braço direito: encerrada")
 			: LOCTEXT("ArmDemoRefused", "O braço direito está sob outro controle: a demonstração foi recusada."));
 	}
+}
+
+// --- Interação ---
+
+UHMInteractionComponent* AHMLabDirector::GetInteraction() const
+{
+	const APawn* Pawn = ConfiguredPawn.Get();
+	return Pawn ? Pawn->FindComponentByClass<UHMInteractionComponent>() : nullptr;
+}
+
+UHMReachComponent* AHMLabDirector::GetReach() const
+{
+	const APawn* Pawn = ConfiguredPawn.Get();
+	return Pawn ? Pawn->FindComponentByClass<UHMReachComponent>() : nullptr;
+}
+
+UHMInteractionComponent* AHMLabDirector::RequireInteraction() const
+{
+	UHMInteractionComponent* Interaction = GetInteraction();
+	if (!Interaction)
+	{
+		ShowNotice(LOCTEXT("NoInteraction", "Este personagem não interage com objetos."));
+	}
+	return Interaction;
+}
+
+void AHMLabDirector::Interact()
+{
+	UHMInteractionComponent* Interaction = RequireInteraction();
+	if (!Interaction)
+	{
+		return;
+	}
+	const FHMInteractionRecord& Record = Interaction->GetRecord();
+	const bool bWasInteracting = Interaction->IsInteracting();
+	const int32 PreviousId = Record.Id;
+	const FText Selected = FText::FromString(Awareness.IsValid() ? Awareness->GetSelected().Describe() : FString());
+
+	if (Interaction->Interact())
+	{
+		const bool bReleased = bWasInteracting && Record.Id == PreviousId && Record.Outcome == EHMInteractionOutcome::Completed;
+		ShowNotice(bReleased ? LOCTEXT("InteractRelease", "Soltar") : FText::Format(LOCTEXT("InteractStart", "Tocar: {0}"), Selected));
+	}
+	else if (Record.Id != PreviousId)
+	{
+		ShowNotice(FText::Format(LOCTEXT("InteractRefused", "{0}: {1}"), FText::FromString(Record.Target.Describe()),
+			FText::FromString(HumanMotion::Reach::ToString(Record.Reason))));
+	}
+	else if (Interaction->IsInteracting())
+	{
+		ShowNotice(FText::Format(LOCTEXT("InteractBusy", "Já em andamento: {0}"), FText::FromString(Record.Target.Describe())));
+	}
+	else if (Interaction->HasPending())
+	{
+		ShowNotice(LOCTEXT("InteractWaiting", "Outro pedido já espera o braço."));
+	}
+	else
+	{
+		ShowNotice(LOCTEXT("InteractNoTarget", "Nenhum alvo que dê para tocar daqui."));
+	}
+}
+
+void AHMLabDirector::CancelInteraction()
+{
+	UHMInteractionComponent* Interaction = RequireInteraction();
+	if (!Interaction)
+	{
+		return;
+	}
+	const bool bWasInteracting = Interaction->IsInteracting() || Interaction->HasPending();
+	Interaction->Cancel();
+	ShowNotice(!bWasInteracting ? LOCTEXT("CancelNothing", "Nenhuma interação em andamento.")
+		: Interaction->IsInteracting() || Interaction->HasPending() ? LOCTEXT("CancelLocked", "Esta interação não pode ser cancelada.")
+		: LOCTEXT("CancelDone", "Interação cancelada."));
+}
+
+void AHMLabDirector::CycleApproachMode()
+{
+	UHMInteractionComponent* Interaction = RequireInteraction();
+	if (!Interaction)
+	{
+		return;
+	}
+	constexpr uint8 NumModes = static_cast<uint8>(EHMApproachMode::Automatic) + 1;
+	Interaction->SetMode(static_cast<EHMApproachMode>((static_cast<uint8>(Interaction->Defaults.Mode) + 1) % NumModes));
+	const FText ModeName = UHMDebugHUDWidget::GetApproachModeName(Interaction->Defaults.Mode);
+	ShowNotice(FText::Format(LOCTEXT("ApproachModeChanged", "Modo de aproximação: {0}"), ModeName));
+	UE_LOG(LogHumanMotionLab, Log, TEXT("Modo de aproximação: %s."), *ModeName.ToString());
+}
+
+void AHMLabDirector::CycleHand()
+{
+	UHMInteractionComponent* Interaction = RequireInteraction();
+	if (!Interaction)
+	{
+		return;
+	}
+	const EHMHandRule Current = Interaction->Defaults.Hand;
+	Interaction->SetHand(Current == EHMHandRule::OnlyLeft ? EHMHandRule::OnlyRight : Current == EHMHandRule::OnlyRight ? EHMHandRule::Any : EHMHandRule::OnlyLeft);
+	const FText HandName = UHMDebugHUDWidget::GetHandRuleName(Interaction->Defaults.Hand);
+	ShowNotice(FText::Format(LOCTEXT("HandChanged", "Mão: {0}"), HandName));
+	UE_LOG(LogHumanMotionLab, Log, TEXT("Mão: %s."), *HandName.ToString());
+}
+
+void AHMLabDirector::CycleReachProfile()
+{
+	UHMReachComponent* Reach = RequireInteraction() ? GetReach() : nullptr;
+	if (!Reach)
+	{
+		return;
+	}
+	const int32 NumProfiles = Reach->Profiles.Num();
+	const int32 Current = Reach->Profiles.IndexOfByKey(Reach->Profile);
+	UHMReachProfile* Next = nullptr;
+	for (int32 Step = 1; Step <= NumProfiles && !Next; ++Step)
+	{
+		// A lista é editada à mão e pode ter entradas vazias.
+		Next = Reach->Profiles[(Current + Step) % NumProfiles];
+	}
+	if (!Next)
+	{
+		ShowNotice(LOCTEXT("NoReachProfiles", "O personagem não tem estilos de alcance cadastrados."));
+		return;
+	}
+	Reach->SetProfile(Next);
+	ShowNotice(FText::Format(LOCTEXT("ReachProfileChanged", "Estilo de alcance: {0}"), FText::FromName(Next->ProfileName)));
+	UE_LOG(LogHumanMotionLab, Log, TEXT("Estilo de alcance: %s."), *Next->ProfileName.ToString());
+}
+
+void AHMLabDirector::CycleInteractionView()
+{
+	UHMInteractionDebugComponent* Debug = RequireInteraction() ? InteractionDebug.Get() : nullptr;
+	if (!Debug)
+	{
+		return;
+	}
+	const FText ViewName = Debug->CycleView();
+	InteractionDrawFlags = Debug->GetDrawFlags();
+	ShowNotice(FText::Format(LOCTEXT("InteractionViewChanged", "Visuais da interação: {0}"), ViewName));
+}
+
+void AHMLabDirector::HandleSelectionChanged(const FHMInteractionPointRef& Previous, const FHMInteractionPointRef& Current)
+{
+	HighlightTarget(Current);
+}
+
+void AHMLabDirector::HighlightTarget(const FHMInteractionPointRef& Selected)
+{
+	const UHMInteractionTargetComponent* Component = Selected.Target.Get();
+	AHMTouchTarget* Next = Component ? Cast<AHMTouchTarget>(Component->GetOwner()) : nullptr;
+	AHMTouchTarget* Lit = HighlightedTarget.Get();
+	if (Next == Lit)
+	{
+		return;
+	}
+	if (Lit)
+	{
+		Lit->SetSelected(false);
+	}
+	if (Next)
+	{
+		Next->SetSelected(true);
+	}
+	HighlightedTarget = Next;
 }
 
 // --- Personagem de comparação ---

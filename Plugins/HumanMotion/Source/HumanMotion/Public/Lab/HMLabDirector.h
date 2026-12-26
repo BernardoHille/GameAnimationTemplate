@@ -5,6 +5,7 @@
 #include "Async/Future.h"
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "Interaction/HMInteractionTypes.h"
 #include "Locomotion/HMLocomotionTypes.h"
 #include "Telemetry/HMTelemetryTypes.h"
 #include "HMLabDirector.generated.h"
@@ -12,13 +13,18 @@
 class ACameraActor;
 class AHMComparisonController;
 class AHMLabZone;
+class AHMTouchTarget;
 class APlayerController;
 class FViewport;
 class UHMCharacterTelemetryComponent;
 class UHMDebugDrawComponent;
 class UHMDebugHUDWidget;
+class UHMInteractionComponent;
+class UHMInteractionDebugComponent;
 class UHMLocomotionComponent;
+class UHMReachComponent;
 class UHMSkeletonProfile;
+class UHMSpatialAwarenessComponent;
 class UInputAction;
 class UInputMappingContext;
 class UTextRenderComponent;
@@ -51,6 +57,8 @@ enum class EHMReviewCamera : uint8
  *   K gravar telemetria | P sequência de imagens | H ajuda
  *   L próximo perfil de locomoção | I escolher funcionalidade | Y ligar ou desligar a escolhida
  *   B demonstração do braço direito | G personagem de comparação ao lado do jogador
+ *   F tocar o alvo ou soltar | X cancelar | Z modo de aproximação | Q estilo de alcance | . mão | , visuais da interação
+ * No controle: direcional para cima toca ou solta, para baixo cancela.
  */
 UCLASS()
 class HUMANMOTION_API AHMLabDirector : public AActor
@@ -114,6 +122,12 @@ public:
 	bool TeleportPlayer(const FTransform& FeetTransform);
 
 	/**
+	 * Recomeça a animação, com o corpo alinhado à cápsula. Para depois de um teleporte: o nó de raiz do template guarda a torção do corpo
+	 * em relação a ela, e o personagem chegaria virado para outro lado.
+	 */
+	static void AlignBody(APawn& Pawn);
+
+	/**
 	 * Só muda o ponto de vista. A entrada de movimento continua relativa à rotação de controle, não à câmera de revisão:
 	 * "frente" é a mesma direção em todas elas, e a locomoção observada é a mesma do jogo.
 	 */
@@ -163,6 +177,29 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
 	void ToggleBodyControlDemo();
 
+	/** Toca o alvo selecionado ou, com a mão nele, solta. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void Interact();
+
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void CancelInteraction();
+
+	/** Manual, assistido, automático. Vale a partir do próximo pedido. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void CycleApproachMode();
+
+	/** Mão automática, só a esquerda, só a direita. Vale a partir do próximo pedido. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void CycleHand();
+
+	/** Próximo dos Profiles do UHMReachComponent do jogador. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void CycleReachProfile();
+
+	/** Próxima vista do UHMInteractionDebugComponent. Continua a mesma quando o personagem é trocado. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
+	void CycleInteractionView();
+
 	/** Cria ou remove o personagem de comparação. */
 	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Lab")
 	void ToggleComparison();
@@ -190,6 +227,13 @@ public:
 	/** Do personagem do jogador; nullptr no original. */
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
 	UHMLocomotionComponent* GetLocomotion() const;
+
+	/** Do personagem do jogador; nullptr em quem não interage. */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
+	UHMInteractionComponent* GetInteraction() const;
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
+	UHMReachComponent* GetReach() const;
 
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|Lab")
 	UHMDebugHUDWidget* GetHUD() const { return HUD; }
@@ -236,6 +280,8 @@ private:
 	void ConfigurePawn(APawn* Pawn);
 	/** Devolve ao personagem anterior o nível de telemetria e os visuais que ele tinha. */
 	void ReleasePawn();
+	void ConfigureInteraction(APawn& Pawn);
+	void ReleaseInteraction();
 	/** Única regra que decide a profundidade da coleta: o que HUD, visuais e gravação exigem, nunca abaixo do nível do dono. */
 	void UpdateTelemetryLevel();
 	void FinishRecording();
@@ -255,6 +301,13 @@ private:
 	void ShowNotice(const FText& Text) const;
 	/** O componente de locomoção do jogador, ou nullptr depois de avisar que ele não existe. */
 	UHMLocomotionComponent* RequireLocomotion() const;
+	/** O mesmo para a interação. */
+	UHMInteractionComponent* RequireInteraction() const;
+
+	UFUNCTION()
+	void HandleSelectionChanged(const FHMInteractionPointRef& Previous, const FHMInteractionPointRef& Current);
+	/** Acende o objeto do ponto escolhido e apaga o anterior. Um objeto pode ter vários pontos. */
+	void HighlightTarget(const FHMInteractionPointRef& Selected);
 
 	bool SpawnComparison();
 	/** Põe o personagem de comparação ao lado do ponto em que estão os pés do jogador, do lado em que houver espaço. */
@@ -303,6 +356,9 @@ private:
 	TObjectPtr<UHMDebugDrawComponent> FallbackDebugDraw;
 
 	UPROPERTY(Transient)
+	TObjectPtr<UHMInteractionDebugComponent> FallbackInteractionDebug;
+
+	UPROPERTY(Transient)
 	TObjectPtr<APawn> ComparisonPawn;
 
 	UPROPERTY(Transient)
@@ -320,6 +376,9 @@ private:
 	TWeakObjectPtr<APawn> ConfiguredPawn;
 	TWeakObjectPtr<UHMCharacterTelemetryComponent> Telemetry;
 	TWeakObjectPtr<UHMDebugDrawComponent> DebugDraw;
+	TWeakObjectPtr<UHMInteractionDebugComponent> InteractionDebug;
+	TWeakObjectPtr<UHMSpatialAwarenessComponent> Awareness;
+	TWeakObjectPtr<AHMTouchTarget> HighlightedTarget;
 
 	EHMReviewCamera Camera = EHMReviewCamera::Gameplay;
 	FVector SmoothedTarget = FVector::ZeroVector;
@@ -337,6 +396,9 @@ private:
 	bool bInitialized = false;
 	bool bTechnicalVisuals = false;
 	bool bDebugDrawBaseline = false;
+	/** Camadas escolhidas aqui e as que o componente do personagem já tinha. */
+	int32 InteractionDrawFlags = 0;
+	int32 InteractionDrawBaseline = 0;
 	bool bManualRecording = false;
 	bool bComparisonActive = false;
 	/** A viewport do jogo foi posta em CaptureSize e precisa voltar a acompanhar a janela. */

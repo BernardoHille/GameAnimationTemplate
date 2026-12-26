@@ -4,6 +4,9 @@
 
 #include "BodyControl/HMBodyControlComponent.h"
 #include "Debug/HMDebugDrawComponent.h"
+#include "Interaction/HMInteractionComponent.h"
+#include "Interaction/HMReachComponent.h"
+#include "Interaction/HMSpatialAwarenessComponent.h"
 #include "Locomotion/HMLocomotionComponent.h"
 #include "Rendering/DrawElements.h"
 #include "Styling/CoreStyle.h"
@@ -28,6 +31,8 @@ namespace HumanMotion::DebugHUDPrivate
 	constexpr float PanelGap = 8.0f;
 	/** Acima da borda inferior, onde os jogos costumam ter a própria interface. */
 	constexpr float NoticeMargin = 56.0f;
+	/** Abaixo do aviso das teclas: os dois podem aparecer juntos. */
+	constexpr float PromptMargin = 20.0f;
 	/** Avanço da fonte monoespaçada no tamanho usado para valores; define a largura das colunas. */
 	constexpr float CharWidth = 7.25f;
 	constexpr float FootColumnWidth = 92.0f;
@@ -35,6 +40,9 @@ namespace HumanMotion::DebugHUDPrivate
 	constexpr float GraphGutter = 26.0f;
 	constexpr float GutterLabelHeight = 11.0f;
 	constexpr double KmhPerCms = 0.036;
+	/** Um alvo recusado só é comentado se o jogador está olhando para ele. graus. */
+	constexpr float NearMissAngle = 25.0f;
+	const TCHAR* const PromptSeparator = TEXT("  ·  ");
 
 	FLinearColor TextColor() { return FLinearColor(FColor(232, 235, 240)); }
 	FLinearColor MutedColor() { return FLinearColor(FColor(150, 157, 168)); }
@@ -220,6 +228,137 @@ namespace HumanMotion::DebugHUDPrivate
 			// Cinza tem dois significados; a palavra os separa.
 			return !Slide.bInContact && Slide.ContactSource != EHMContactSource::Unavailable ? TEXT("sem contato") : TEXT("indisponível");
 		}
+	}
+
+	FString DescribeError(double Distance, double Angle)
+	{
+		return Number(Distance, 1) + TEXT(" cm · ") + Number(Angle, 0) + TEXT("°");
+	}
+
+	FString WithKey(const FText& Key, const TCHAR* Action)
+	{
+		return Key.IsEmpty() ? FString(Action) : FString::Printf(TEXT("[%s] %s"), *Key.ToString(), Action);
+	}
+
+	/** O alvo para o qual o jogador olha e que não pode ser escolhido. Os que ele nem vê, ou que estão desligados, não contam. */
+	const FHMInteractionCandidate* FindNearMiss(const UHMSpatialAwarenessComponent& Awareness)
+	{
+		const FHMInteractionCandidate* Best = nullptr;
+		for (const FHMInteractionCandidate& Candidate : Awareness.GetCandidates())
+		{
+			switch (Candidate.Rejection)
+			{
+			case EHMReachReason::None:
+			case EHMReachReason::InvalidData:
+			case EHMReachReason::TargetDisabled:
+			case EHMReachReason::TargetDestroyed:
+			case EHMReachReason::Occluded:
+				continue;
+			default:
+				break;
+			}
+			if (FMath::Abs(Candidate.CameraAngle) <= NearMissAngle && (!Best || FMath::Abs(Candidate.CameraAngle) < FMath::Abs(Best->CameraAngle)))
+			{
+				Best = &Candidate;
+			}
+		}
+		return Best;
+	}
+
+	FString DescribeAction(const FHMBodyReachSolution& Reach, const FText& Key)
+	{
+		const TCHAR* How = nullptr;
+		switch (Reach.Class)
+		{
+		case EHMReachClass::DirectReach:
+			How = TEXT("alcance direto");
+			break;
+		case EHMReachClass::UpperBodyReach:
+			How = TEXT("braço e tronco");
+			break;
+		case EHMReachClass::FullBodyReach:
+			How = TEXT("corpo inteiro");
+			break;
+		case EHMReachClass::RequiresTurn:
+			return WithKey(Key, TEXT("Virar e tocar"));
+		case EHMReachClass::RequiresStep:
+			return WithKey(Key, TEXT("Dar um passo e tocar"));
+		case EHMReachClass::RequiresApproach:
+			return WithKey(Key, TEXT("Aproximar e tocar"));
+		default:
+			return FString();
+		}
+		return WithKey(Key, TEXT("Tocar")) + PromptSeparator + How + TEXT(", mão ") + HumanMotion::Reach::ToString(Reach.Hand);
+	}
+
+	FString DescribeRefusal(EHMReachReason Reason)
+	{
+		switch (Reason)
+		{
+		case EHMReachReason::TooFar:
+		case EHMReachReason::TooClose:
+		case EHMReachReason::TooHigh:
+		case EHMReachReason::TooLow:
+		case EHMReachReason::WristLimit:
+		case EHMReachReason::Unbalanced:
+			return TEXT("Fora de alcance: ") + HumanMotion::Reach::ToString(Reason);
+		default:
+			return TEXT("Indisponível: ") + HumanMotion::Reach::ToString(Reason);
+		}
+	}
+
+	FString DescribeOutcome(const FHMInteractionRecord& Record)
+	{
+		switch (Record.Outcome)
+		{
+		case EHMInteractionOutcome::Completed:
+			// Um toque sem permanência termina antes da primeira medida: zero, ali, não seria um erro nulo.
+			return Record.MaxError > 0.0f ? TEXT("Tocou  ·  erro médio ") + DescribeError(Record.MeanError, Record.MeanAngle) : FString(TEXT("Tocou"));
+		case EHMInteractionOutcome::Cancelled:
+			if (Record.Reason == EHMReachReason::PlayerCancelled)
+			{
+				return TEXT("Cancelado");
+			}
+			return TEXT("Cancelado: ") + (Record.Reason == EHMReachReason::PlayerMoved
+				? FString(TEXT("o jogador voltou a andar"))
+				: HumanMotion::Reach::ToString(Record.Reason));
+		case EHMInteractionOutcome::Failed:
+			return TEXT("Falhou: ") + HumanMotion::Reach::ToString(Record.Reason);
+		case EHMInteractionOutcome::Refused:
+			return TEXT("Recusado: ") + HumanMotion::Reach::ToString(Record.Reason);
+		default:
+			return FString();
+		}
+	}
+
+	/** O que dá para fazer agora, ou por que não dá. Vazio = nada a dizer. */
+	FString DescribePrompt(const FHMDebugHUDState& State)
+	{
+		if (!State.HasInteraction())
+		{
+			return FString();
+		}
+		const FHMInteractionRecord& Record = State.Interaction->GetRecord();
+		if (State.Interaction->IsInteracting())
+		{
+			const bool bTouching = Record.State == EHMInteractionState::Contact || Record.State == EHMInteractionState::Holding;
+			const FString Cancel = Record.Interrupt != EHMInterruptPolicy::Locked ? WithKey(State.CancelKey, TEXT("Cancelar")) : FString();
+			if (bTouching)
+			{
+				return WithKey(State.InteractKey, TEXT("Soltar")) + (Cancel.IsEmpty() ? FString() : PromptSeparator + Cancel);
+			}
+			return (Cancel.IsEmpty() ? FString() : Cancel + PromptSeparator) + HumanMotion::Reach::ToString(Record.State);
+		}
+		if (State.bShowOutcome)
+		{
+			return DescribeOutcome(Record);
+		}
+		if (const FHMInteractionCandidate* Selected = State.Awareness->FindCandidate(State.Awareness->GetSelected()))
+		{
+			return DescribeAction(Selected->Reach, State.InteractKey);
+		}
+		const FHMInteractionCandidate* NearMiss = FindNearMiss(*State.Awareness);
+		return NearMiss ? DescribeRefusal(NearMiss->Rejection) : FString();
 	}
 
 	FString ListUnavailable(const FHMFrameSample& Sample)
@@ -522,6 +661,10 @@ void SHMDebugHUD::Construct(const FArguments& InArgs)
 		+ SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(ScreenMargin, ScreenMargin, ScreenMargin, NoticeMargin)
 		[
 			BuildNotice()
+		]
+		+ SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Bottom).Padding(ScreenMargin, ScreenMargin, ScreenMargin, PromptMargin)
+		[
+			BuildPrompt()
 		]
 	];
 
@@ -1056,6 +1199,39 @@ TSharedRef<SWidget> SHMDebugHUD::BuildControlsSection()
 	return Box;
 }
 
+TSharedRef<SWidget> SHMDebugHUD::BuildInteractionSection()
+{
+	// O motivo é uma frase, e o alvo, dois nomes: ocupam quase a linha inteira.
+	constexpr int32 PhraseChars = 34;
+	constexpr int32 MarginChars = 14;
+
+	const TSharedRef<SVerticalBox> Box = SNew(SVerticalBox);
+	AddRow(*Box, MakeRow(EValue::InteractionMode, TEXT("Modo de aproximação"), MarginChars));
+	AddRow(*Box, MakeRow(EValue::InteractionStyle, TEXT("Estilo de alcance"), 22));
+	AddRow(*Box, MakeRow(EValue::InteractionTarget, TEXT("Alvo"), PhraseChars));
+	AddRow(*Box, MakeRow(EValue::InteractionClass, TEXT("Classe")));
+	AddRow(*Box, MakeRow(EValue::InteractionReason, TEXT("Motivo"), PhraseChars));
+	AddRow(*Box, MakeRow(EValue::InteractionState, TEXT("Estado")));
+	AddRow(*Box, MakeRow(EValue::InteractionHand, TEXT("Mão")));
+	AddRow(*Box, MakeRow(EValue::InteractionEffort, TEXT("Esforço")));
+	AddRow(*Box, MakeRow(EValue::InteractionError, TEXT("Erro da palma")));
+	AddRow(*Box, MakeRow(EValue::InteractionBalance, TEXT("Margem de equilíbrio"), MarginChars));
+	AddRow(*Box, MakeRow(EValue::InteractionLast, TEXT("Último"), PhraseChars));
+	AddRow(*Box, MakeRow(EValue::InteractionCandidates, TEXT("Candidatos")), true);
+	AddRow(*Box, MakeRow(EValue::InteractionQueries, TEXT("Percepção"), PhraseChars - 4), true);
+	AddRow(*Box, MakeRow(EValue::AwarenessCost, TEXT("Custo da percepção"), MarginChars), true);
+	AddRow(*Box, MakeRow(EValue::ReachCost, TEXT("Custo do alcance"), MarginChars), true);
+	AddRow(*Box, MakeRow(EValue::InteractionCost, TEXT("Custo da interação"), MarginChars), true);
+	AddRow(*Box, MakeRow(EValue::PlanCost, TEXT("Último plano")), true);
+	Box->AddSlot().AutoHeight().Padding(0.0f, 7.0f)
+	[
+		MakeHairline()
+	];
+	Box->SetVisibility(EVisibility::Collapsed);
+	InteractionSection = Box;
+	return Box;
+}
+
 TSharedRef<SWidget> SHMDebugHUD::BuildFeaturesSection()
 {
 	using namespace HumanMotion::DebugHUDPrivate;
@@ -1130,6 +1306,10 @@ TSharedRef<SWidget> SHMDebugHUD::BuildLocomotionPanel()
 				]
 				+ SVerticalBox::Slot().AutoHeight()
 				[
+					BuildInteractionSection()
+				]
+				+ SVerticalBox::Slot().AutoHeight()
+				[
 					BuildFeaturesSection()
 				]
 			]
@@ -1149,6 +1329,21 @@ TSharedRef<SWidget> SHMDebugHUD::BuildNotice()
 			.ColorAndOpacity(FSlateColor(TextColor()))
 			.Justification(ETextJustify::Center)
 			.WrapTextAt(520.0f)
+		];
+}
+
+TSharedRef<SWidget> SHMDebugHUD::BuildPrompt()
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	return SAssignNew(PromptBox, SBorder)
+		.BorderImage(&PanelBrush)
+		.Padding(FMargin(PanelPadding, 5.0f))
+		.Visibility(EVisibility::Collapsed)
+		[
+			SAssignNew(Prompt.Text, STextBlock)
+			.Font(LabelFont())
+			.ColorAndOpacity(FSlateColor(TextColor()))
 		];
 }
 
@@ -1274,6 +1469,8 @@ void SHMDebugHUD::ClearHistory()
 
 void SHMDebugHUD::Refresh(const FHMDebugHUDState& State)
 {
+	using namespace HumanMotion::DebugHUDPrivate;
+
 	const bool bHasSample = State.Telemetry && State.Telemetry->GetTelemetryLevel() != EHMTelemetryLevel::Off && State.Telemetry->HasSample();
 	const FHMFrameSample* Sample = bHasSample ? &State.Telemetry->GetLatestSample() : nullptr;
 	const bool bPanel = Mode == EHMHUDMode::Full || Mode == EHMHUDMode::Technical;
@@ -1292,8 +1489,13 @@ void SHMDebugHUD::Refresh(const FHMDebugHUDState& State)
 	{
 		RefreshLocomotion(*State.Locomotion);
 		RefreshControls(State.BodyControl);
+		RefreshInteraction(State);
 		RefreshFeatures(*State.Locomotion, State.SelectedFeature);
 	}
+
+	const FString Action = Mode != EHMHUDMode::Hidden ? DescribePrompt(State) : FString();
+	Prompt.Set(Action);
+	PromptBox->SetVisibility(Action.IsEmpty() ? EVisibility::Collapsed : EVisibility::HitTestInvisible);
 }
 
 void SHMDebugHUD::RefreshStrip(const FHMDebugHUDState& State, const FHMFrameSample* Sample)
@@ -1526,6 +1728,80 @@ void SHMDebugHUD::RefreshControls(const UHMBodyControlComponent* Component)
 			Cells.Detail.Set(FString::Printf(TEXT("%s p%d %.0f%% %s"), DescribeRegion(Status.Region), Status.Priority,
 				Status.AppliedWeight * 100.0f, DescribePhase(Status.Phase)));
 		}
+	}
+}
+
+void SHMDebugHUD::RefreshInteraction(const FHMDebugHUDState& State)
+{
+	using namespace HumanMotion::DebugHUDPrivate;
+
+	const bool bShown = State.HasInteraction();
+	InteractionSection->SetVisibility(bShown ? EVisibility::HitTestInvisible : EVisibility::Collapsed);
+	if (!bShown)
+	{
+		return;
+	}
+
+	const FString Unavailable(Dash);
+	const UHMInteractionComponent& Interaction = *State.Interaction;
+	const UHMReachComponent& Reach = *State.Reach;
+	const FHMInteractionRecord& Record = Interaction.GetRecord();
+	const FHMReachStatus& Status = Reach.GetStatus();
+	const bool bInteracting = Interaction.IsInteracting();
+
+	// Sem alvo escolhido, o que interessa é por que aquele para o qual o jogador olha não serve.
+	const FHMInteractionCandidate* Candidate = State.Awareness->FindCandidate(bInteracting ? Record.Target : State.Awareness->GetSelected());
+	if (!Candidate && !bInteracting)
+	{
+		Candidate = FindNearMiss(*State.Awareness);
+	}
+	const FHMInteractionPointRef Target = bInteracting ? Record.Target : Candidate ? Candidate->Ref : FHMInteractionPointRef();
+	const FHMBodyReachSolution* Solution = Reach.IsActive() ? &Reach.GetSolution() : Candidate ? &Candidate->Reach : nullptr;
+	const EHMReachReason Rejection = Candidate ? Candidate->Rejection : EHMReachReason::None;
+	const EHMReachReason Reason = Rejection == EHMReachReason::None && Solution ? Solution->Reason : Rejection;
+	const bool bReachable = Solution && Solution->IsReachable();
+
+	SetValue(EValue::InteractionMode, FString::Printf(TEXT("%s, mão %s"), *UHMDebugHUDWidget::GetApproachModeName(Interaction.Defaults.Mode).ToString(),
+		*UHMDebugHUDWidget::GetHandRuleName(Interaction.Defaults.Hand).ToString()));
+	SetValue(EValue::InteractionStyle, NameOrDash(Reach.GetProfile().ProfileName));
+	SetValue(EValue::InteractionTarget, Target.IsSet() ? Target.Describe() : Unavailable);
+	SetValue(EValue::InteractionClass, Solution ? HumanMotion::Reach::ToString(Solution->Class) : Unavailable);
+	SetValue(EValue::InteractionReason, Reason != EHMReachReason::None ? HumanMotion::Reach::ToString(Reason) : Unavailable);
+	SetValue(EValue::InteractionState, HumanMotion::Reach::ToString(Record.State));
+	SetValue(EValue::InteractionHand, bReachable ? HumanMotion::Reach::ToString(Solution->Hand) : Unavailable);
+	SetValue(EValue::InteractionEffort, bReachable ? Number(Solution->Effort * 100.0, 0) + TEXT("%") : Unavailable);
+	SetValue(EValue::InteractionBalance, bReachable ? Number(Solution->BalanceMargin, 1) + TEXT(" cm") : Unavailable);
+
+	// Na ida, o erro deste instante; depois, a média do último contato. Na volta a mão se afasta de propósito.
+	const bool bMeasuring = Status.Phase >= EHMInteractionState::Reaching && Status.Phase < EHMInteractionState::Retracting;
+	SetValue(EValue::InteractionError, bMeasuring ? DescribeError(Status.LocationError, Status.AngleError)
+		: Record.MaxError > 0.0f ? TEXT("média ") + DescribeError(Record.MeanError, Record.MeanAngle)
+		: Unavailable);
+
+	FString Last = Record.Id != 0 ? HumanMotion::Reach::ToString(Record.Outcome) : Unavailable;
+	if (Record.Reason != EHMReachReason::None)
+	{
+		Last += TEXT(": ") + HumanMotion::Reach::ToString(Record.Reason);
+	}
+	SetValue(EValue::InteractionLast, Last);
+
+	if (Mode == EHMHUDMode::Technical)
+	{
+		const TConstArrayView<FHMInteractionCandidate> Candidates = State.Awareness->GetCandidates();
+		int32 NumAccepted = 0;
+		for (const FHMInteractionCandidate& Item : Candidates)
+		{
+			NumAccepted += Item.Rejection == EHMReachReason::None ? 1 : 0;
+		}
+		const FHMPerceptionStats& Stats = State.Awareness->GetStats();
+		SetValue(EValue::InteractionCandidates, FString::Printf(TEXT("%d de %d aceitos"), NumAccepted, Candidates.Num()));
+		SetValue(EValue::InteractionQueries, FString::Printf(TEXT("%d cons. · %d aval. · "), Stats.Queries, Stats.Solves) + Number(Stats.UpdatesPerSecond, 0) + TEXT("/s"));
+		SetValue(EValue::AwarenessCost, Stats.TotalUpdates > 0 ? Number(Stats.UpdateTime, 3) + TEXT(" ms") : Unavailable);
+		SetValue(EValue::ReachCost, Number(Reach.GetLastTickCostMs(), 3) + TEXT(" ms"));
+		SetValue(EValue::InteractionCost, Number(Interaction.GetLastTickCostMs(), 3) + TEXT(" ms"));
+		SetValue(EValue::PlanCost, Interaction.GetLastPlanCostMs() > 0.0f
+			? FString::Printf(TEXT("%d cons. · "), Interaction.GetLastPlanQueries()) + Number(Interaction.GetLastPlanCostMs(), 3) + TEXT(" ms")
+			: Unavailable);
 	}
 }
 
