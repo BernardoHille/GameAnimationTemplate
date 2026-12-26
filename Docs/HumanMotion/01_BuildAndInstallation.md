@@ -62,11 +62,18 @@ Os assets são versionados, mas podem ser refeitos por script, nesta ordem. Cada
    g = {'__file__': CAMINHO}; exec(open(CAMINHO, encoding='utf-8').read(), g); await g['build']()
    ```
 
+3. Locomoção, também pelo `execute_python`, sempre depois dos outros dois:
+
+   ```python
+   g = {'__file__': CAMINHO}; exec(open(CAMINHO, encoding='utf-8').read(), g); await g['build'](call_tool)
+   ```
+
 
 | Script | Resultado |
 |---|---|
 | `Tools/Unreal/build_integration.py` | Personagem, GameMode, perfis e HUD |
 | `Tools/Unreal/build_lab.py` | Materiais, malhas e o mapa do laboratório |
+| `Tools/Unreal/build_locomotion.py` | Perfis de locomoção, conjunto de movimento, Animation Blueprints, componentes do personagem e a comparação lado a lado do laboratório |
 
 `build_lab.py` refaz somente os atores com a tag `HM.Generated`. O que for colocado à mão no mapa é preservado. Malhas e materiais que já existem são reaproveitados; para refazer um deles, apague-o antes.
 

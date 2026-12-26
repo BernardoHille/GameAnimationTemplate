@@ -2,7 +2,7 @@
 
 ## Locomoção original
 
-Medidos no `SandboxCharacter_CMC` sem modificação. **Não foram corrigidos**: a baseline precisa descrever o template como ele é.
+Medidos no `SandboxCharacter_CMC` sem modificação. **Não foram corrigidos no original**: a baseline precisa descrever o template como ele é. O que a fase 2 mudou no personagem HumanMotion está em [Phase2/09_AutomatedTests.md](Phase2/09_AutomatedTests.md).
 
 Mediana de 3 execuções no pior pé, com mínimo e máximo quando diferem. Em negrito, o que passa do limite de qualidade (30 cm/s de deslizamento no p95, 3 cm por apoio, 3 cm de penetração no p95).
 
@@ -23,9 +23,9 @@ Esses valores estão gravados em `Plugins/HumanMotionGASP/Config/Game.ini`, com 
 
 ### O que acontece em cada caso
 
-- **Parada após corrida.** No instante em que a cápsula chega a zero, o pé direito plantado desliza cerca de 16 cm em três quadros, em `M_Neutral_Run_Stop_F_Rfoot`. O contato autorado está em 0,98: a animação diz que o pé está preso.
+- **Parada após corrida.** No instante em que a cápsula chega a zero, o pé direito plantado desliza cerca de 16 cm em três quadros, em `M_Neutral_Run_Stop_F_Rfoot`. O contato está em 0,98. A fase 2 mostrou por quê: a queda vem da mistura entre duas animações, e o Foot Placement do template só trava o pé acima de 0,99.
 - **Mudança de 45°.** O valor alto do HM_008 vem da parada no fim do teste, e não da curva. Por isso alterna entre 35,8 e 59,4 cm/s de uma execução para outra.
-- **Escada.** A cápsula sobe o degrau antes de o IK levantar o pé. Por alguns quadros a sola fica de 15 a 22 cm abaixo do degrau enquanto a curva diz "apoiado".
+- **Escada.** A sola aparece de 15 a 22 cm abaixo do piso porque a ponta do pé entra no espelho do degrau seguinte. A revisão quadro a quadro da fase 2 confirmou isso em 31 dos 32 quadros; a explicação anterior, de que a cápsula subia antes do IK, estava errada.
 - **Círculo contínuo.** A mediana é próxima de zero. O p95 alto vem do último quadro de cada apoio, quando o pé já saiu e a curva ainda marca 0,97.
 
 ## Medição
@@ -38,7 +38,7 @@ Esses valores estão gravados em `Plugins/HumanMotionGASP/Config/Game.ini`, com 
 | A medição por `Automation` ocorre no editor | Os tempos incluem o custo do editor e não representam um jogo empacotado |
 | Nenhuma medição em build empacotado | Desempenho final desconhecido |
 | Por `Automation` há quadros isolados de 19 a 27 ms; na baseline a cadência é regular | A pose em que cada passo cai muda, e os valores no limite variam de uma rodada para outra. Um `QualityConcern` só indica regressão se se repetir com cadência regular, no derivado e não no original (`run_baseline.py`) |
-| Um personagem por vez | O custo com muitos personagens não foi medido |
+| Um personagem por vez na fase 1 | A fase 2 mediu 1, 5 e 10 personagens: ver [10_PerformanceComparison.md](Phase2/10_PerformanceComparison.md) |
 | Com o personagem Mover, as curvas de contato são indisponíveis no perfil atual | O contato passa a ser geométrico. Um perfil próprio para o Mover ainda não existe |
 
 ### O que a cadência faz com os limites

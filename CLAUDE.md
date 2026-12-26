@@ -14,11 +14,12 @@ Framework de movimento humano em Unreal Engine 5.9, construído sobre o Game Ani
 
 | Caminho | Conteúdo |
 |---|---|
-| `Plugins/HumanMotion/Source/HumanMotion` | Runtime: telemetria, análise, HUD, laboratório |
+| `Plugins/HumanMotion/Source/HumanMotion` | Runtime: locomoção, mecânica corporal, controle corporal, telemetria, análise, HUD, laboratório |
+| `Plugins/HumanMotion/Source/HumanMotionAnimGraph` | Versão de editor do nó de pose `HM Body Mechanics` |
 | `Plugins/HumanMotion/Source/HumanMotionEditor` | Menu do editor e índices de Pose Search |
-| `Plugins/HumanMotion/Source/HumanMotionTests` | Testes de unidade, 30 testes de movimento, benchmark |
+| `Plugins/HumanMotion/Source/HumanMotionTests` | Testes de unidade, 50 testes de movimento, benchmark |
 | `Plugins/HumanMotion/Content` | Malhas, materiais e HUD genéricos. Não referencia `/Game` |
-| `Plugins/HumanMotionGASP` | Integração com o template: personagem, GameMode, perfis e mapa |
+| `Plugins/HumanMotionGASP` | Integração com o template: personagem, Animation Blueprints, GameMode, perfis de locomoção e mapa |
 | `Tools/Unreal` | Scripts Python que rodam dentro do editor |
 | `Tools/HumanMotion` | Relatórios. Python puro, sem dependências |
 | `Saved/HumanMotion` | Resultados. Não versionado |
@@ -68,14 +69,16 @@ No editor: **Tools > Session Frontend > Automation**, filtro `HumanMotion`.
 
 | Grupo | O que cobre | Precisa de PIE |
 |---|---|---|
-| `HumanMotion.Core` | Estatística, análise, exportação | Não |
-| `HumanMotion.Gameplay` | HM_001 a HM_030, com o personagem real | Sim, abre sozinho |
+| `HumanMotion.Core` | Estatística, análise, exportação, contas da locomoção e do corpo | Não |
+| `HumanMotion.Gameplay` | HM_001 a HM_050, com o personagem real | Sim, abre sozinho |
 
 Pelo MCP: `AutomationTestToolset.AutomationTestToolset`, com `DiscoverTests`, `ListTests`, `RunTests` e `GetTestResults`.
 
 Resultados: `Saved/HumanMotion/Reports/Runs`, uma pasta por processo do editor. Se o editor terminar no meio, `hm_report.py journal` mostra o que foi concluído. `Tools/Watch-Editor.ps1` registra memória e o motivo do encerramento.
 
 Baseline e custo: `Tools/Unreal/run_baseline.py`. Detalhes em `Docs/HumanMotion/05_AutomatedTests.md` e `07_PerformanceBaseline.md`.
+
+Comparar o original com os perfis da fase 2: `run_baseline.start_phase2(3)` no editor e `hm_report.py phase2` depois. Detalhes em `Docs/HumanMotion/Phase2/09_AutomatedTests.md`.
 
 Uma alteração está pronta quando compila sem avisos, `HumanMotion.Core` passa inteiro, os testes de movimento afetados foram executados e a integridade dos originais foi conferida.
 
@@ -114,7 +117,14 @@ Comentários explicam o porquê, não o quê. Sem pseudocódigo, sem módulo vaz
 - **`QualityConcern` por `Automation`**: quadros irregulares bastam para causá-lo, também no original. Confirme com `run_baseline.py` antes de tratar como regressão.
 - **Live Coding**: não use para mudar `UCLASS`, `USTRUCT`, `UPROPERTY` ou construtores.
 - **Referência de `/Game` para plugin**: é rejeitada pela validação do projeto.
+- **Pino ligado por *Property Access***: chama a função da classe-pai. Sobrescrevê-la no Animation Blueprint filho não tem efeito.
+- **Editor em segundo plano**: sem foco, o editor cai para 3 quadros por segundo. O executor de testes desliga isso sozinho; um script próprio precisa desligar `bThrottleCPUWhenNotForeground` antes de medir.
+- **Relógio do motor (5.9)**: `FApp::SetUseFixedTimeStep` e similares, chamados dentro do *tick* de um ator, se perdem quando a tarefa termina. Use o `FTSTicker`.
 
 ## Estado atual
 
-Fases 0 e 1 concluídas e validadas: proteção dos originais, plugins, laboratório, telemetria, testes e baseline. A locomoção é a do template, sem alteração. Próximo passo em `Docs/HumanMotion/10_NextPhase.md`; pendências em `08_KnownIssues.md`.
+Fases 0 e 1 concluídas e validadas: proteção dos originais, plugins, laboratório, telemetria, testes e baseline.
+
+Fase 2 concluída: perfis *Original*, *Realistic* (padrão) e *Responsive*, frenagem e viradas casadas com a animação, pés em degraus, inclinação, respiração e controle por região do corpo. O perfil *Original* não altera nada. Documentação em `Docs/HumanMotion/Phase2/`: comece por `00_ExecutiveSummary.md`; limites em `12_KnownLimitations.md`; próximo passo em `14_NextPhaseRecommendation.md`.
+
+Os perfis e o conjunto de animações são gerados por `Tools/Unreal/build_locomotion.py`. Um valor ajustado à mão no asset se perde na próxima execução: leve-o para o script. Depois de `build_lab.py`, rode `build_locomotion.py` de novo: ele devolve a comparação lado a lado (tecla **G**) ao laboratório.

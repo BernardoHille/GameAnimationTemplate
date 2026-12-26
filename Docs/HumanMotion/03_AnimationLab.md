@@ -17,9 +17,18 @@ Escala real: 1 unidade = 1 cm. A luz e a exposição são fixas e não há ilumi
 | O | Visuais técnicos |
 | K | Iniciar ou encerrar gravação de telemetria |
 | P | Iniciar ou encerrar sequência de imagens |
+| L | Próximo perfil de locomoção: Original, Realistic, Responsive |
+| I | Escolher uma funcionalidade |
+| Y | Ligar ou desligar a funcionalidade escolhida |
+| G | Mostrar ou retirar o personagem original ao lado, com os mesmos comandos |
+| B | Pedir ou devolver o controle do braço direito |
 | H | Ajuda |
 
 Os comandos do template continuam valendo: WASD, mouse, Shift (segurar para sprint), Ctrl (liga e desliga andar), C (liga e desliga agachar), Espaço (pular e transpor). As teclas do laboratório foram escolhidas por não serem usadas pelo template nem pelo PIE. Tudo também pode ser chamado por Blueprint no `AHMLabDirector`.
+
+O nome do perfil ativo aparece no HUD, e as escolhas valem no mesmo instante, mesmo andando. Com **L** no perfil *Original* o personagem se move como o do template. Só o ponto de partida difere: no laboratório, o corpo começa orientado pelo movimento em todos os perfis, e o do template começa voltado para a câmera. A tecla de *strafe* do template alterna os dois modos. As funcionalidades que **I** percorre: Inertia, Braking, Curve Corrections, Foot Stabilization, Pelvis Adjustment, Procedural Lean, Secondary Motion, Breathing, Idle Variations, Body Control e Motion Matching.
+
+O personagem de comparação (**G**) copia a entrada e o modo de movimento do seu. Como as velocidades dos perfis são diferentes, os dois se afastam ao longo do percurso: isso faz parte da comparação.
 
 ## Zonas
 
@@ -64,4 +73,4 @@ ffmpeg -framerate 30 -i frame_%05d.png -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c
 
 ## Alterar o laboratório
 
-O mapa é gerado por `Tools/Unreal/build_lab.py`. Os atores gerados têm a tag `HM.Generated` e são refeitos a cada execução; os demais são preservados. Para uma mudança permanente na geometria, edite o script. Malhas e materiais que já existem são reaproveitados pelo nome: se mudar as medidas de uma rampa, de uma escada ou de um móvel, apague antes a malha correspondente em `/HumanMotion/Meshes`, ou a antiga continuará no mapa. Para um experimento, coloque atores à mão no mapa.
+O mapa é gerado por `Tools/Unreal/build_lab.py`. Os atores gerados têm a tag `HM.Generated` e são refeitos a cada execução; os demais são preservados. Para uma mudança permanente na geometria, edite o script e execute `build_locomotion.py` depois dele: sem isso, a tecla **G** fica sem personagem de comparação. Malhas e materiais que já existem são reaproveitados pelo nome: se mudar as medidas de uma rampa, de uma escada ou de um móvel, apague antes a malha correspondente em `/HumanMotion/Meshes`, ou a antiga continuará no mapa. Para um experimento, coloque atores à mão no mapa.

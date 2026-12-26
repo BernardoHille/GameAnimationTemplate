@@ -2,6 +2,8 @@
 
 Medida em 25/12/2026, no editor, com um i5-11400F, uma RTX 3060 e a Unreal Engine 5.9.0. É a referência para qualquer mudança futura na locomoção.
 
+Os custos daqui foram medidos com o personagem seguindo a câmera (*strafe*). A fase 2 mede o personagem orientado pelo movimento e com até 10 em cena: os números das duas não se comparam. Ver [10_PerformanceComparison.md](Phase2/10_PerformanceComparison.md).
+
 ## O que foi comparado
 
 | Configuração | Personagem | Execuções |

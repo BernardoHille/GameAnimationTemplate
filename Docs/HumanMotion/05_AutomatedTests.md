@@ -4,8 +4,10 @@ Há dois grupos. Os de unidade verificam as contas com dados sintéticos de resp
 
 | Grupo | Quantidade | Duração | O que cobre |
 |---|---|---|---|
-| `HumanMotion.Core` | 37 | Alguns segundos | Estatística, análise de movimento, deslizamento, exportação, diário |
-| `HumanMotion.Gameplay` | 30 | Cerca de 5 min | HM_001 a HM_030 |
+| `HumanMotion.Core` | 74 | Alguns segundos | Estatística, análise de movimento, deslizamento, exportação, diário, contas da locomoção e do corpo |
+| `HumanMotion.Gameplay` | 50 | Cerca de 9 min | HM_001 a HM_050 |
+
+Este documento descreve os 30 da fase 1 e as regras comuns. HM_031 a HM_050 estão em [Phase2/09_AutomatedTests.md](Phase2/09_AutomatedTests.md).
 
 ## Executar
 
@@ -22,7 +24,7 @@ Não rode testes de movimento em paralelo nem durante uma compilação.
 - **Taxa fixa.** Teto de 60 quadros por segundo, para que as execuções sejam comparáveis.
 - **Engasgo da máquina não é resultado do personagem.** Um quadro acima de 100 ms descarta a tentativa. São até três; a tentativa descartada é guardada e contada no relatório.
 
-## Os 30 testes
+## Os 30 testes da fase 1
 
 | Teste | Movimento | O que precisa acontecer |
 |---|---|---|
@@ -70,7 +72,7 @@ Executar e ter qualidade são perguntas diferentes, com respostas separadas.
 | `Blocked` | Faltou uma pré-condição: mapa, marcador, asset |
 | `InfrastructureFailure` | Defeito do teste ou da coleta |
 
-Qualquer estado diferente de `Executed` também aparece como falha no Session Frontend, com a mensagem "não foi executado". Não é uma falha do personagem.
+Qualquer estado diferente de `Executed` também aparece como falha no Session Frontend, com a mensagem "não foi executado". Não é uma falha do personagem. A exceção é `Unsupported` nos testes da fase 2 que dependem de um componente que o personagem não tem: gera só um aviso.
 
 | Qualidade | Significado | Reprova? |
 |---|---|---|
@@ -145,7 +147,7 @@ Ele grava em `Saved/HumanMotion/Logs`. Se o editor terminar, reúne o código de
 ## Acrescentar um teste
 
 1. Crie a definição em `HMTestLibrary.cpp` com `Define`, os passos e as verificações.
-2. Se precisar de um novo ponto de partida, acrescente o marcador em `Tools/Unreal/build_lab.py` e execute o script, que refaz e salva o mapa. Sem o marcador no mapa, o teste termina como `Blocked`.
+2. Se precisar de um novo ponto de partida, acrescente o marcador em `Tools/Unreal/build_lab.py` e execute o script, que refaz e salva o mapa. Execute depois `build_locomotion.py`: sem ele a tecla **G** fica sem personagem de comparação. Sem o marcador no mapa, o teste termina como `Blocked`.
 3. Compile. O teste aparece sozinho na lista, porque `HMGameplayTests.cpp` percorre a biblioteca.
 4. Rode com o personagem original antes de definir qualquer limite.
-5. Atualize a quantidade de testes em `ALL_TESTS` (`Tools/Unreal/run_baseline.py`), em `EXPECTED_TEST_IDS` (`Tools/HumanMotion/hm_report.py`) e em `QualityChecksHaveReference` (`HMCoreTests.cpp`), que hoje esperam 30.
+5. Atualize a quantidade de testes em `ALL_TESTS` (`Tools/Unreal/run_baseline.py`), em `EXPECTED_TEST_IDS` (`Tools/HumanMotion/hm_report.py`) e em `QualityChecksHaveReference` (`HMCoreTests.cpp`), que hoje esperam 50.

@@ -133,10 +133,12 @@ python Tools\HumanMotion\hm_report.py --help
 | Comando | Resultado |
 |---|---|
 | `session` | Gráficos de uma sessão: velocidade, aceleração, deslizamento, pelve, tempo de quadro |
-| `suite` | Tabela dos 30 testes de uma configuração |
+| `suite` | Tabela dos 50 testes de uma configuração |
 | `compare` | Duas ou mais configurações lado a lado |
 | `benchmark` | Custo por configuração, com intervalo de confiança |
 | `limits` | Não é relatório: grava em `.ini` a referência do personagem original. Ver [05_AutomatedTests.md](05_AutomatedTests.md) |
+| `phase2` | Original contra os perfis da fase 2, teste a teste |
+| `journal` | O que foi concluído numa rodada interrompida |
 | `index` | Página que lista os relatórios gerados |
 
 Os relatórios são HTML e Markdown, abrem sem internet e não precisam de nenhuma biblioteca.

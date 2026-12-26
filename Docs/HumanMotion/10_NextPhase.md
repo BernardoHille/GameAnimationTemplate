@@ -1,5 +1,7 @@
 # Próxima fase
 
+> Escrito ao fim da fase 1. A fase 2 foi feita com outro escopo, a locomoção e o corpo, e incluiu o árbitro descrito abaixo. A recomendação atual está em [Phase2/14_NextPhaseRecommendation.md](Phase2/14_NextPhaseRecommendation.md).
+
 As fases 0 e 1 entregaram a base: projeto protegido, plugin compilando, laboratório, medição e testes. Nenhum movimento foi alterado. A fase 2 é a primeira que muda o personagem.
 
 ## Recomendação: núcleo de controle do corpo
@@ -37,7 +39,9 @@ A baseline aponta situações em que a locomoção original perde qualidade. Os 
 
 O pé desliza nas **transições**, e não nos ciclos: curvas de 135° e 180°, paradas depois de corrida e sprint, e passagem de andar para correr. Comece pela parada em `M_Neutral_Run_Stop_F_Rfoot`: ela aparece em vários testes, dura 5 ou 6 quadros e é fácil de reproduzir com o HM_003.
 
-Trate cada uma como uma mudança isolada, com comparação antes e depois:
+Trate cada uma como uma mudança isolada, com comparação antes e depois.
+
+> **Os passos abaixo valem só para a baseline da fase 1.** `C_TelemetryOn` usa agora o perfil *Original*, com tudo desligado: o antes e o depois sairiam iguais. Para avaliar uma mudança nos perfis, use `run_baseline.start_phase2` e `hm_report.py phase2`: ver [Phase2/09_AutomatedTests.md](Phase2/09_AutomatedTests.md).
 
 1. Meça com `run_baseline.py`.
 2. Guarde o resultado: renomeie `Saved/HumanMotion/Reports/Baseline/C_TelemetryOn` para `C_Antes`. A próxima medição grava nos mesmos nomes de arquivo.
@@ -58,4 +62,4 @@ Trate cada uma como uma mudança isolada, com comparação antes e depois:
 
 1. Leia `CLAUDE.md`.
 2. Rode `Tools/Test-Integrity.ps1` e os testes `HumanMotion.Core`.
-3. Crie uma branch a partir de `feature/humanmotion-foundation`.
+3. Crie uma branch a partir de `feature/humanmotion-realistic-locomotion`.

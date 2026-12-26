@@ -1,5 +1,7 @@
 # Arquitetura
 
+> Escrito na fase 1. O personagem ganhou depois locomoção, Animation Blueprint, controle corporal e o módulo `HumanMotionAnimGraph`: ver [Phase2/02_LocomotionArchitecture.md](Phase2/02_LocomotionArchitecture.md). O que está aqui sobre plugins, telemetria e laboratório continua valendo.
+
 ## Dois plugins
 
 | Plugin | Conteúdo | Pode referenciar o template? |

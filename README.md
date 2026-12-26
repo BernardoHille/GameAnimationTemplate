@@ -1,20 +1,27 @@
 # HumanMotion
 
-Instrumentação, telemetria e laboratório de testes para desenvolver movimento humano realista na Unreal Engine 5.9, usando o Game Animation Sample da Epic como base de locomoção.
+Movimento humano realista na Unreal Engine 5.9, sobre o Game Animation Sample da Epic: perfis de locomoção, contato dos pés, mecânica corporal, controle por região do corpo, telemetria e laboratório de testes.
 
 Este repositório contém **apenas código e conteúdo próprios**. O template original da Epic não está incluído e precisa ser instalado à parte.
 
 ## Objetivo
 
-Antes de melhorar a locomoção é preciso medi-la. As fases 0 e 1 entregam essa base:
+Antes de melhorar a locomoção é preciso medi-la. As fases 0 e 1 entregaram essa base:
 
 - um componente C++ que mede o que o personagem realmente fez, depois do AnimGraph e do IK;
 - uma métrica de foot sliding que separa rolamento e pivô naturais de deslizamento;
 - um laboratório em escala real com nove zonas;
-- 30 testes automatizados que conduzem o personagem por Enhanced Input;
+- testes automatizados que conduzem o personagem por Enhanced Input, hoje 50;
 - comparação de desempenho e comportamento entre o personagem original e o derivado.
 
-Nenhuma locomoção nova foi implementada, e nenhum defeito do template foi corrigido, para que a baseline continue representativa.
+A fase 2 muda o movimento, sem substituir o Motion Matching e sem tocar em nenhum asset da Epic:
+
+- três perfis trocáveis durante o jogo: *Original*, *Realistic* e *Responsive*;
+- velocidades, aceleração, frenagem e viradas ajustadas às animações, para o pé não deslizar;
+- pés que acompanham degraus e rampas, inclinação nas curvas, postura, respiração e repouso;
+- um árbitro que entrega uma região do corpo, como o braço direito, a outro sistema enquanto o personagem anda.
+
+Cada parte pode ser desligada separadamente. Resultados, limites e revisão visual em [Docs/HumanMotion/Phase2](Docs/HumanMotion/Phase2/PHASE_2_COMPLETION_REPORT.md).
 
 ## Requisitos
 
@@ -48,10 +55,11 @@ Detalhes e solução de problemas: [Docs/HumanMotion/01_BuildAndInstallation.md]
 | Caminho | Conteúdo |
 |---|---|
 | `Plugins/HumanMotion` | Núcleo reutilizável. Não referencia conteúdo do template |
-| `Plugins/HumanMotion/Source/HumanMotion` | Runtime: telemetria, análise, exportação, HUD, desenho técnico, operação do laboratório |
+| `Plugins/HumanMotion/Source/HumanMotion` | Runtime: locomoção, mecânica e controle corporal, telemetria, análise, exportação, HUD, operação do laboratório |
+| `Plugins/HumanMotion/Source/HumanMotionAnimGraph` | Versão de editor do nó de pose |
 | `Plugins/HumanMotion/Source/HumanMotionEditor` | Editor: menu e preparação dos índices de Pose Search |
 | `Plugins/HumanMotion/Source/HumanMotionTests` | Testes de unidade, testes de movimento e benchmark |
-| `Plugins/HumanMotionGASP` | Integração com o template: personagem e GameMode derivados, perfis e mapa |
+| `Plugins/HumanMotionGASP` | Integração com o template: personagem, Animation Blueprints e GameMode derivados, perfis de locomoção e mapa |
 | `Tools` | Compilação, abertura do editor, integridade, construção do laboratório e relatórios |
 | `Docs/HumanMotion` | Documentação técnica |
 
