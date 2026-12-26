@@ -14,6 +14,8 @@ namespace HumanMotion::LocomotionMathPrivate
 	constexpr float FollowGain = 6.0f;
 	/** Salto da animação, em cm, que não vem de arredondamento nem de oscilação da taxa de quadros. */
 	constexpr float FollowJump = 8.0f;
+	// Fração da frenagem mínima abaixo da qual a parada da animação está longe demais para o ajuste ajudar.
+	constexpr float UnreachableMatch = 0.5f;
 
 	/** Faixa de ângulo em que FHMGaitSettings::PivotDepth entra. Em 90° as animações ainda seguem quase a linha reta; em 135° quase param. */
 	constexpr double PivotDepthStart = 80.0;
@@ -112,7 +114,7 @@ namespace HumanMotion::Locomotion
 		return bRunning ? Requested : EHMGait::Walk;
 	}
 
-	float GetGaitSpeed(const FHMGaitSettings& Gait, EHMGait GaitType, float Response, const FHMAnalogSettings& Settings)
+	float GetGaitSpeed(const FHMGaitSettings& Gait, EHMGait GaitType, float Response, const FHMAnalogSettings& Settings, bool bWalkOnly)
 	{
 		if (!Settings.bEnabled)
 		{
@@ -120,7 +122,8 @@ namespace HumanMotion::Locomotion
 		}
 		// Cada marcha usa só o trecho da resposta em que pode estar ativa, para percorrer a faixa inteira de velocidade.
 		const float Exit = FMath::Min(Settings.RunExit, Settings.RunEnter);
-		const float Alpha = GaitType == EHMGait::Walk ? Fraction(Finite(Response), 0.0f, Settings.RunEnter) : Fraction(Finite(Response), Exit, 1.0f);
+		const float Alpha = GaitType == EHMGait::Walk ? Fraction(Finite(Response), 0.0f, bWalkOnly ? 1.0f : Settings.RunEnter)
+			: Fraction(Finite(Response), Exit, 1.0f);
 		return FMath::Lerp(FMath::Min(Gait.MinSpeed, Gait.Speed), Gait.Speed, Alpha);
 	}
 
@@ -150,6 +153,24 @@ namespace HumanMotion::Locomotion
 			return Gait.GroundFriction;
 		}
 		return FMath::Min(Gait.GroundFriction, Gait.TurnAcceleration / TurnPerFriction);
+	}
+
+	EHMGait FindGaitOfSpeed(const UHMCharacterLocomotionProfile& Profile, float Speed)
+	{
+		for (const EHMGait Gait : { EHMGait::Walk, EHMGait::Run })
+		{
+			if (Speed <= Profile.GetGait(Gait).Speed * 1.05f)
+			{
+				return Gait;
+			}
+		}
+		return EHMGait::Sprint;
+	}
+
+	FVector2D StepTurn(const FVector2D& Velocity, const FVector2D& Direction, float Friction, float DeltaSeconds)
+	{
+		const double Alpha = 1.0 - FMath::Exp(-FMath::Max(Friction, 0.0f) * FMath::Max(DeltaSeconds, 0.0f));
+		return FMath::Lerp(Velocity, Direction * Velocity.Size(), Alpha);
 	}
 
 	FVector2D StepPivot(const FVector2D& Velocity, const FVector2D& Target, float Deceleration, float Acceleration, float DeltaSeconds)
@@ -242,6 +263,12 @@ namespace HumanMotion::Locomotion
 		return 0.0f;
 	}
 
+	float GetStrideCommitment(float Traveled)
+	{
+		// cm. Uma passada de quem sai do repouso andando tem de 40 a 50 cm; antes de um terço dela o pé de trás nem saiu do chão.
+		return FMath::SmoothStep(15.0f, 45.0f, Traveled);
+	}
+
 	float MatchBraking(float Speed, float Distance, float Base, const FHMBrakingSettings& Settings)
 	{
 		if (!FMath::IsFinite(Speed) || !FMath::IsFinite(Distance))
@@ -254,7 +281,14 @@ namespace HumanMotion::Locomotion
 		{
 			return Highest;
 		}
-		return FMath::Clamp(FMath::Square(Speed) / (2.0f * Distance), Lowest, Highest);
+		const float Wanted = FMath::Square(Speed) / (2.0f * Distance);
+		if (Wanted < Lowest)
+		{
+			// Frear no limite só compensa se a parada ainda cair perto da animação. Quando ela anda muito mais do que o corpo pode andar, como
+			// depois de um toque curto na entrada, o limite alongaria a parada sem casar nada.
+			return FMath::Lerp(Base, Lowest, Fraction(Wanted, UnreachableMatch * Lowest, Lowest));
+		}
+		return FMath::Min(Wanted, Highest);
 	}
 
 	bool FStopFollower::Begin(float Speed, float Remaining, float Step, float Base, const FHMBrakingSettings& Settings, float DeltaSeconds)

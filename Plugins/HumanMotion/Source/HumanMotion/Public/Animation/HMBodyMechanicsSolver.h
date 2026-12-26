@@ -71,14 +71,54 @@ namespace HumanMotion::BodyMechanics
 	};
 
 	/**
+	 * Mede o giro do cotovelo em torno da linha ombro-punho a partir de como um braço dobra naturalmente naquela direção.
+	 *
+	 * Pedir ao cotovelo uma direção no espaço não basta durante o movimento: quando a mão passa rente a essa direção, ela deixa de dizer para
+	 * que lado dobrar, e o cotovelo salta. Toda referência tem uma direção assim. A desta é atrás e acima do ombro, aonde a mão não vai.
+	 */
+	struct HUMANMOTION_API FElbowFrame
+	{
+		FVector RestAxis = FVector(UE_INV_SQRT_2, 0.0, -UE_INV_SQRT_2);
+		FVector RestBend = FVector(-UE_INV_SQRT_2, 0.0, -UE_INV_SQRT_2);
+
+		static FElbowFrame Make(const FBodyFrame& Axes, bool bLeft);
+
+		/** Axis é a direção do ombro ao punho, unitária. */
+		FVector GetNaturalBend(const FVector& Axis) const;
+		/** Radianos, de -PI a PI. Zero se Bend não tem lado. */
+		double GetSwivel(const FVector& Axis, const FVector& Bend) const;
+		FVector GetBend(const FVector& Axis, double Swivel) const;
+	};
+
+	/** Giro pedido ao cotovelo, medido onde a mão vai chegar, e quanto dele já vale. */
+	struct FElbowGoal
+	{
+		FElbowFrame Frame;
+		double Swivel = 0.0;
+		double Weight = 0.0;
+	};
+
+	/**
 	 * Leva a ponta até Target com a raiz em UpperLocation. O plano do joelho ou cotovelo acompanha o membro; sem alterar raiz nem alvo,
 	 * a pose recebida volta intacta. Não estica: alvo longe demais deixa o membro reto na direção dele. End gira com Lower.
 	 *
 	 * @param FallbackBend	Para onde o membro dobra quando está reto e a pose não informa o plano.
-	 * @param Pole			Direção pedida para o joelho ou cotovelo; PoleWeight diz quanto dela seguir.
 	 */
 	HUMANMOTION_API void SolveLimb(FLimbPose& Limb, const FVector& UpperLocation, const FVector& Target, const FVector& FallbackBend,
-		const FVector& Pole = FVector::ZeroVector, double PoleWeight = 0.0);
+		const FElbowGoal* Goal = nullptr);
+
+	/**
+	 * O giro que traz os dedos de volta para a direção do antebraço quando o punho dobraria além de Range. Até Range não mexe em nada; daí em
+	 * diante o excesso se achata, sem tranco, em mais WristSlack graus. Forearm e Fingers são direções. Range em radianos.
+	 */
+	HUMANMOTION_API FQuat GetWristRelief(const FVector& Forearm, const FVector& Fingers, double Range);
+
+	/**
+	 * Fração Share do giro que leva From a To, sem trocar de lado. Perto de 180 graus o caminho mais curto passa de um lado para o outro de um
+	 * quadro para o seguinte, e a meio caminho a mão saltaria. Turn é o giro inteiro do quadro anterior e recebe o deste; com bRestart, ou com
+	 * Share zero, vale de novo o mais curto.
+	 */
+	HUMANMOTION_API FQuat TurnToward(const FQuat& From, const FQuat& To, double Share, bool bRestart, FQuat& Turn);
 
 	/** Distância efetiva para um alvo a Distance: igual até SoftStart, e daí em diante tende a Limit sem tranco. */
 	HUMANMOTION_API double GetSoftReach(double Distance, double SoftStart, double Limit);
@@ -91,6 +131,13 @@ namespace HumanMotion::BodyMechanics
 
 	/** Inclinação para a frente de um segmento que aponta para cima, no plano frente-cima. */
 	HUMANMOTION_API double GetForwardPitch(const FVector& Segment, const FBodyFrame& Axes);
+
+	/**
+	 * Parte de um giro do tronco que cabe a cada segmento: 0 = pelve, 1..NumSpine = vértebras da lombar ao tórax. Um valor por eixo, na
+	 * convenção de FBodyFrame::MakeTurn; a soma dos segmentos é 1. A flexão é do quadril e da lombar; o giro em torno da vertical, do
+	 * tórax. O giro inteiro resulta de girar cada segmento em torno da própria origem, da pelve para cima, com os eixos do corpo parados.
+	 */
+	HUMANMOTION_API FVector GetTrunkShare(int32 Segment, int32 NumSpine);
 
 	/** Fase da passada, -1..1: positiva com o pé esquerdo à frente. Suave também nos extremos. */
 	HUMANMOTION_API double GetStridePhase(const FVector& LeftFoot, const FVector& RightFoot, double LegLength, const FBodyFrame& Axes);
@@ -126,12 +173,43 @@ namespace HumanMotion::BodyMechanics
 	 *
 	 * @param Contact	1 = apoiado.
 	 * @param Speed		cm/s. Parado não há quina a cruzar, mesmo que a curva de contato diga que o pé está livre.
+	 * @param Slid		Quanto o pé já está fora do lugar por causa disto. Quem começou a sair da quina continua, em vez de mudar de ideia a cada quadro.
 	 */
-	HUMANMOTION_API FFootAdjustment GetFootAdjustment(const FSolePoints& Sole, const FHMFootGround& Ground, double Contact, double Speed, const FHMFootContactSettings& Settings);
+	HUMANMOTION_API FFootAdjustment GetFootAdjustment(const FSolePoints& Sole, const FHMFootGround& Ground, double Contact, double Speed, const FHMFootContactSettings& Settings, double Slid = 0.0);
+
+	/** Elevação de um pé apoiado que se desloca pelo chão a Speed cm/s. Zero no apoio comum, em que ele quase não anda. */
+	HUMANMOTION_API double GetStepOutLift(double Speed, double Contact, const FHMFootContactSettings& Settings);
 
 	/**
 	 * Quanto da elevação sobra quando a pose recebida sobe sozinha Rise cm com o pé apoiado. A sola fica onde estava, em vez de subir
 	 * com as duas correções somadas. Nunca tira o que o piso ainda exige.
 	 */
 	HUMANMOTION_API double GetYieldedLift(double Lift, double Needed, double Rise, double Contact);
+
+	/**
+	 * Um pé que não sai do lugar enquanto o corpo alcança alguma coisa. Parado, o clipe ainda pode trocar, do fim de um giro para o repouso
+	 * por exemplo, e o pé giraria em torno da ponta debaixo de quem está inclinado sobre ele.
+	 */
+	struct HUMANMOTION_API FFootPlant
+	{
+		/**
+		 * Onde o pé fica neste quadro, no mundo. Received é o da pose recebida. Preso, ele fica onde apareceu por último; solto, volta à pose
+		 * em ReleaseTime. Uma pose que se afasta demais dele é outro movimento, e o pé vai com ela.
+		 */
+		FTransform Update(const FTransform& Received, bool bWanted, double ReleaseTime, double DeltaTime);
+
+		bool IsActive() const { return Alpha > 0.0; }
+
+	private:
+		FTransform Blend(const FTransform& Received) const;
+
+		FTransform Held = FTransform::Identity;
+		/** Do pé recebido ao preso, no último quadro em que ele esteve preso. */
+		FVector Offset = FVector::ZeroVector;
+		FQuat Turn = FQuat::Identity;
+		/** 1 = preso, 0 = na pose recebida. */
+		double Alpha = 0.0;
+		bool bHeld = false;
+		bool bWasWanted = false;
+	};
 }

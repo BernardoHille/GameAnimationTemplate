@@ -139,6 +139,11 @@ TArray<FHMBodyControlStatus> UHMBodyControlComponent::GetAllControls() const
 	return Status;
 }
 
+bool UHMBodyControlComponent::IsRegionFree(EHMBodyRegion Region, EHMBodyControlMode Mode, int32 Priority, FHMBodyControlHandle Except) const
+{
+	return Arbiter.IsFree(Region, Mode, Priority, Except);
+}
+
 float UHMBodyControlComponent::GetRegionWeight(EHMBodyRegion Region) const
 {
 	return Arbiter.GetRegionWeight(Region);

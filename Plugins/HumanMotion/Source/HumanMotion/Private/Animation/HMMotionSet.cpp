@@ -5,6 +5,9 @@
 
 namespace
 {
+/** Acima disto quem inverte a direção ainda tem velocidade para frear: uma partida, que começa parada, deixaria o pé para trás. cm/s. */
+constexpr float MaxStartPivotSpeed = 90.0f;
+
 /** A situação está ativa neste estado? A ordem das regras é a prioridade: aterrissar vence continuar a passada. */
 bool IsActive(EHMMotionSituation Situation, const FHMMotionQuery& Query)
 {
@@ -24,7 +27,7 @@ bool IsActive(EHMMotionSituation Situation, const FHMMotionQuery& Query)
 	case EHMMotionSituation::Stop:
 		return !Query.bInAir && !Query.bMoving && !bLanded;
 	case EHMMotionSituation::Start:
-		return !Query.bInAir && Query.bMoving && !bLanded && Query.bStarting;
+		return !Query.bInAir && Query.bMoving && !bLanded && Query.bStarting && !(Query.bPivoting && Query.Speed > MaxStartPivotSpeed);
 	case EHMMotionSituation::Loop:
 		return !Query.bInAir && Query.bMoving && !bLanded;
 	case EHMMotionSituation::Pivot:

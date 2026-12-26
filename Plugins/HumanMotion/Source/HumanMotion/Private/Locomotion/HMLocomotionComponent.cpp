@@ -48,6 +48,8 @@ namespace HumanMotion::LocomotionComponentPrivate
 	/** Uma soltura abaixo disto não é uma parada, é o fim de um ajuste de posição. */
 	constexpr float MinStopSpeed = 20.0f;
 	constexpr float RestSpeed = 5.0f;
+	/** Entrada que devolve o personagem ao jogador num deslocamento já cancelado, mesmo que ele não pudesse ser interrompido. */
+	constexpr float ReleasedCancelInput = 0.3f;
 	/** Abaixo destas velocidades a direção do movimento é ruído. */
 	constexpr float MinTurnAngleSpeed = 10.0f;
 	constexpr float MinTurnRateSpeed = 60.0f;
@@ -58,6 +60,10 @@ namespace HumanMotion::LocomotionComponentPrivate
 	constexpr float MinPivotSpeed = 50.0f;
 	/** Virada concluída, em graus. */
 	constexpr float PivotEndAngle = 6.0f;
+	/** Giro parado: velocidade até a qual o corpo conta como parado, torção em que ele termina e duração máxima. */
+	constexpr float TurnInPlaceSpeed = 12.0f;
+	constexpr double TurnInPlaceEndAngle = 8.0;
+	constexpr float TurnInPlaceTimeout = 2.5f;
 	/** Mudança do rumo pedido, em graus, que recomeça uma virada em andamento. */
 	constexpr float PivotReplanAngle = 20.0f;
 	/** Fração da velocidade pedida em que a curva começa a entrar na previsão, e em que entra inteira. Antes disso, a arrancada em curva
@@ -148,6 +154,13 @@ namespace HumanMotion::LocomotionComponentPrivate
 	constexpr double MinFloorNormal = 0.6;
 	constexpr double MinStepHeight = 6.0;
 	constexpr double MaxStepRise = 45.0;
+	/**
+	 * Um desnível maior que o de um degrau comum pode ser a tábua de uma estante ou o assento de um banco: com pelo menos este vão embaixo,
+	 * o pé passa por baixo dela, e não por cima. A espessura é a de uma tábua ou de um tampo.
+	 */
+	constexpr double CommonStepRise = 26.0;
+	constexpr double BoardThickness = 8.0;
+	constexpr double RoomUnderBoard = 15.0;
 	/** Desnível entre pontos vizinhos a partir do qual vale a pena olhar o piso sob cada pé. */
 	constexpr double UnevenHeight = 3.0;
 	constexpr float StairEnterTime = 0.15f;
@@ -172,6 +185,8 @@ namespace HumanMotion::LocomotionComponentPrivate
 	// --- Pesos ---
 
 	constexpr double WeightTimeConstant = 0.12;
+	/** Do controle do corpo, ao ser ligado ou desligado. s. */
+	constexpr float ControlFadeTime = 0.35f;
 	constexpr double GroundWeightTimeConstant = 0.08;
 	/** 95% em 0,15 s. */
 	constexpr double StillExitTimeConstant = 0.05;
@@ -367,6 +382,7 @@ void UHMLocomotionComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	}
 	FinishAnimationWork();
 	StopIdleBreak(IdleBreakInterruptTime);
+	EndMoveTo();
 	RestoreMovement();
 	RestoreVariables();
 	AnimOverrides.Restore();
@@ -419,6 +435,7 @@ void UHMLocomotionComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	}
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(HumanMotion::LocomotionMovement);
+		UpdateMoveTo(DeltaTime);
 		UpdateInput(DeltaTime);
 		UpdateKinematics();
 	}
@@ -437,6 +454,7 @@ void UHMLocomotionComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 		TRACE_CPUPROFILER_EVENT_SCOPE(HumanMotion::LocomotionBody);
 		UpdateEffort(DeltaTime);
 		UpdateIdle(DeltaTime);
+		UpdateTurnInPlace(DeltaTime);
 		PublishAnimationVariables();
 		BuildBodyInput(DeltaTime);
 	}
@@ -531,12 +549,14 @@ void UHMLocomotionComponent::ResetDynamics()
 {
 	ResetFilters();
 	bResetPending = true;
+	CancelMoveTo(true);
 	StopIdleBreak(IdleBreakInterruptTime);
 	State.Effort = 0.0f;
 	State.Breath = 0.0f;
 	State.IdleTime = 0.0f;
 	State.LastStopDistance = 0.0f;
 	State.LastStopTime = 0.0f;
+	BodyTurn = FBodyTurn();
 	BreathPhase = 0.0;
 	StillClock = 0.0f;
 	LastIdleBreak = INDEX_NONE;
@@ -772,7 +792,7 @@ void UHMLocomotionComponent::ApplyAnimationSettings()
 	}
 	Published.bWritten = true;
 
-	if (!bWarnedVariables && (!Published.MotionSet || !Published.Tuning || !Published.TurnRate))
+	if (!bWarnedVariables && (!Published.MotionSet || !Published.Tuning || !Published.TurnRate || !Published.StopDistance || !Published.StopTime))
 	{
 		bWarnedVariables = true;
 		TArray<FString> Missing;
@@ -787,6 +807,14 @@ void UHMLocomotionComponent::ApplyAnimationSettings()
 		if (!Published.TurnRate)
 		{
 			Missing.Add(TrajectoryTurnRateVariable.ToString());
+		}
+		if (!Published.StopDistance)
+		{
+			Missing.Add(TrajectoryStopDistanceVariable.ToString());
+		}
+		if (!Published.StopTime)
+		{
+			Missing.Add(TrajectoryStopTimeVariable.ToString());
 		}
 		UE_LOG(LogHumanMotion, Warning, TEXT("%s não tem estas variáveis, ou são de outro tipo: %s. A parte correspondente do perfil fica sem efeito."),
 			*Instance->GetClass()->GetName(), *FString::Join(Missing, TEXT(", ")));
@@ -836,12 +864,21 @@ void UHMLocomotionComponent::BindVariables(UAnimInstance* Instance)
 		Published.OriginalTuning = *TuningProperty->ContainerPtrToValuePtr<FHMMotionMatchingTuning>(Instance);
 	}
 	Published.RestartSearch = FindFProperty<FBoolProperty>(InstanceClass, RestartSearchVariable);
+	Published.TurnInPlace = FindFProperty<FBoolProperty>(InstanceClass, TurnInPlaceVariable);
 	// Uma variável "float" de Blueprint é guardada como double: a classe numérica atende aos dois.
-	const FNumericProperty* TurnRateProperty = FindFProperty<FNumericProperty>(InstanceClass, TrajectoryTurnRateVariable);
-	if (TurnRateProperty && TurnRateProperty->IsFloatingPoint())
+	const auto FindReal = [InstanceClass](FName Name) -> const FNumericProperty*
 	{
-		Published.TurnRate = TurnRateProperty;
-		Published.OriginalTurnRate = TurnRateProperty->GetFloatingPointPropertyValue(TurnRateProperty->ContainerPtrToValuePtr<void>(Instance));
+		const FNumericProperty* Property = FindFProperty<FNumericProperty>(InstanceClass, Name);
+		return Property && Property->IsFloatingPoint() ? Property : nullptr;
+	};
+	Published.StopDistance = FindReal(TrajectoryStopDistanceVariable);
+	Published.StopTime = FindReal(TrajectoryStopTimeVariable);
+	Published.Facing = FindReal(TrajectoryFacingVariable);
+	Published.FacingTime = FindReal(TrajectoryFacingTimeVariable);
+	Published.TurnRate = FindReal(TrajectoryTurnRateVariable);
+	if (Published.TurnRate)
+	{
+		Published.OriginalTurnRate = Published.TurnRate->GetFloatingPointPropertyValue(Published.TurnRate->ContainerPtrToValuePtr<void>(Instance));
 	}
 }
 
@@ -860,8 +897,44 @@ void UHMLocomotionComponent::RestoreVariables()
 		{
 			Published.TurnRate->SetFloatingPointPropertyValue(Published.TurnRate->ContainerPtrToValuePtr<void>(Instance), Published.OriginalTurnRate);
 		}
+		if (Published.StopTime)
+		{
+			Published.StopTime->SetFloatingPointPropertyValue(Published.StopTime->ContainerPtrToValuePtr<void>(Instance), 0.0);
+		}
 	}
 	Published.bWritten = false;
+}
+
+void UHMLocomotionComponent::UpdateTurnInPlace(float DeltaTime)
+{
+	using namespace HumanMotion::LocomotionComponentPrivate;
+
+	const FHMPreciseMoveOutput& Order = MoveOrder.Move.GetOutput();
+	if (MoveOrder.bActive)
+	{
+		BodyTurn.bWanted = true;
+		BodyTurn.Goal = Order.bHasYawGoal ? Order.YawGoal : Character->GetActorRotation().Yaw;
+	}
+	// Andando, quem vira o corpo é a própria caminhada; e quem retoma o controle não quer mais o giro.
+	const bool bStanding = State.bGrounded && State.CurrentSpeed < TurnInPlaceSpeed
+		&& (MoveOrder.bActive ? Order.Phase == EHMPrecisePhase::Turning || Order.Phase == EHMPrecisePhase::Settling : !State.bHasInput);
+	const double Twist = FMath::Abs(FMath::FindDeltaAngleDegrees(BodyForward.Rotation().Yaw, BodyTurn.Goal));
+	if (!BodyTurn.bWanted || !bStanding)
+	{
+		BodyTurn.bActive = false;
+	}
+	else if (!BodyTurn.bActive && Twist >= MoveOrder.Move.GetRequest().BodyTurnAngle)
+	{
+		BodyTurn.bActive = true;
+		BodyTurn.Time = 0.0f;
+		Published.RestartFrames = SearchRestartFrames;
+	}
+	else if (BodyTurn.bActive)
+	{
+		BodyTurn.Time += DeltaTime;
+		BodyTurn.bActive = Twist > TurnInPlaceEndAngle && BodyTurn.Time < TurnInPlaceTimeout;
+	}
+	BodyTurn.bWanted = MoveOrder.bActive || BodyTurn.bActive;
 }
 
 void UHMLocomotionComponent::PublishAnimationVariables()
@@ -879,7 +952,27 @@ void UHMLocomotionComponent::PublishAnimationVariables()
 		}
 		Published.RestartFrames = FMath::Max(Published.RestartFrames - 1, 0);
 	}
-	if (!Instance || !Published.TurnRate || !Published.bWritten)
+	if (Instance && Published.TurnInPlace && Published.Facing && Published.FacingTime)
+	{
+		// Responde a um pedido de MoveTo, e não ao perfil: vale também com o que não altera nada.
+		const double Left = BodyTurn.bActive ? FMath::FindDeltaAngleDegrees(Character->GetActorRotation().Yaw, BodyTurn.Goal) : 0.0;
+		Published.TurnInPlace->SetPropertyValue(Published.TurnInPlace->ContainerPtrToValuePtr<void>(Instance), BodyTurn.bActive);
+		Published.Facing->SetFloatingPointPropertyValue(Published.Facing->ContainerPtrToValuePtr<void>(Instance), Left);
+		Published.FacingTime->SetFloatingPointPropertyValue(Published.FacingTime->ContainerPtrToValuePtr<void>(Instance), FMath::Abs(Left) / MoveOrder.Move.GetRequest().MaxYawRate);
+	}
+	if (!Instance || !Published.bWritten)
+	{
+		return;
+	}
+	if (Published.StopDistance && Published.StopTime)
+	{
+		// Com frenagem constante, o tempo até parar é o dobro da distância pela velocidade.
+		const double StopDistance = MoveOrder.bActive && IsFeatureEnabled(EHMLocomotionFeature::Braking) ? MoveOrder.Move.GetOutput().StopDistance : 0.0;
+		const double StopTime = StopDistance > 0.0 && State.CurrentSpeed > RestSpeed ? 2.0 * StopDistance / State.CurrentSpeed : 0.0;
+		Published.StopDistance->SetFloatingPointPropertyValue(Published.StopDistance->ContainerPtrToValuePtr<void>(Instance), StopDistance);
+		Published.StopTime->SetFloatingPointPropertyValue(Published.StopTime->ContainerPtrToValuePtr<void>(Instance), StopTime);
+	}
+	if (!Published.TurnRate)
 	{
 		return;
 	}
@@ -909,6 +1002,18 @@ bool UHMLocomotionComponent::ReadMoveAction(float& OutMagnitude) const
 	}
 	OutMagnitude = FMath::Min(Magnitude, 1.0f);
 	return true;
+}
+
+float UHMLocomotionComponent::GetPlayerInput() const
+{
+	float Magnitude = Character.IsValid() ? static_cast<float>(FMath::Min(Character->GetPendingMovementInputVector().Size2D(), 1.0)) : 0.0f;
+	// O personagem costuma normalizar a direção: o vetor diria "tudo" por um ruído da alavanca.
+	float Deflection = 0.0f;
+	if (Magnitude > 0.0f && ReadMoveAction(Deflection))
+	{
+		Magnitude = FMath::Min(Magnitude, Deflection);
+	}
+	return Magnitude;
 }
 
 bool UHMLocomotionComponent::ReadGait(EHMGait& OutGait) const
@@ -1008,6 +1113,134 @@ float UHMLocomotionComponent::GetReferenceSpeed(EHMGait Gait) const
 	}
 }
 
+bool UHMLocomotionComponent::MoveTo(const FHMPreciseMoveRequest& Request, float CancelInput)
+{
+	if (!Character.IsValid() || !Movement.IsValid() || !Movement->IsMovingOnGround() || Movement->IsCrouching() || Character->IsPlayingRootMotion())
+	{
+		return false;
+	}
+	if (!MoveOrder.Move.Start(Request))
+	{
+		return false;
+	}
+	MoveOrder.CancelInput = CancelInput;
+	if (!MoveOrder.bActive)
+	{
+		MoveOrder.bActive = true;
+		MoveOrder.bOrientToMovement = false;
+		MoveOrder.bFollowController = false;
+		MoveOrder.bUseControllerYaw = false;
+		HoldRotation();
+	}
+	return true;
+}
+
+bool UHMLocomotionComponent::MoveToPoint(const FVector& Location, float Yaw, bool bFaceYaw)
+{
+	FHMPreciseMoveRequest Request;
+	Request.Location = FVector2D(Location);
+	if (bFaceYaw)
+	{
+		Request.Yaw = Yaw;
+	}
+	return MoveTo(Request);
+}
+
+void UHMLocomotionComponent::CancelMoveTo(bool bImmediate)
+{
+	using namespace HumanMotion::LocomotionComponentPrivate;
+
+	if (MoveOrder.bActive)
+	{
+		MoveOrder.Move.Cancel(bImmediate);
+		// Quem está desistindo não segura mais o jogador.
+		MoveOrder.CancelInput = FMath::Min(MoveOrder.CancelInput, ReleasedCancelInput);
+		if (bImmediate)
+		{
+			EndMoveTo();
+		}
+	}
+}
+
+void UHMLocomotionComponent::HoldRotation()
+{
+	// O dono pode religá-los enquanto o deslocamento dura: o que ele quis por último é o que volta no fim.
+	MoveOrder.bOrientToMovement |= Movement->bOrientRotationToMovement;
+	MoveOrder.bFollowController |= Movement->bUseControllerDesiredRotation;
+	MoveOrder.bUseControllerYaw |= Character->bUseControllerRotationYaw;
+	Movement->bOrientRotationToMovement = false;
+	Movement->bUseControllerDesiredRotation = false;
+	Character->bUseControllerRotationYaw = false;
+}
+
+void UHMLocomotionComponent::EndMoveTo()
+{
+	if (!MoveOrder.bActive)
+	{
+		return;
+	}
+	MoveOrder.bActive = false;
+	if (Movement.IsValid() && Character.IsValid())
+	{
+		Movement->bOrientRotationToMovement |= MoveOrder.bOrientToMovement;
+		Movement->bUseControllerDesiredRotation |= MoveOrder.bFollowController;
+		Character->bUseControllerRotationYaw |= MoveOrder.bUseControllerYaw;
+	}
+}
+
+void UHMLocomotionComponent::UpdateMoveTo(float DeltaTime)
+{
+	if (!MoveOrder.bActive)
+	{
+		if (bPlayerInputHeld)
+		{
+			Character->ConsumeMovementInputVector();
+		}
+		return;
+	}
+	UCharacterMovementComponent& Moving = *Movement;
+	if (!Moving.IsMovingOnGround() || Moving.IsCrouching() || Character->IsPlayingRootMotion() || GetPlayerInput() >= MoveOrder.CancelInput)
+	{
+		// A entrada do jogador já está pendente e vale neste mesmo quadro.
+		CancelMoveTo(true);
+		return;
+	}
+	HoldRotation();
+
+	const float Speed = static_cast<float>(Moving.Velocity.Size2D());
+	const bool bInertia = IsActiveProfile() && IsFeatureEnabled(EHMLocomotionFeature::Inertia);
+	const bool bBraking = IsActiveProfile() && IsFeatureEnabled(EHMLocomotionFeature::Braking);
+	const float WalkSpeed = bInertia ? Profile->GetGait(EHMGait::Walk).Speed : GetReferenceSpeed(EHMGait::Walk);
+	MoveOrder.MaxSpeed = WalkSpeed > 0.0f ? WalkSpeed : Owned.MaxWalkSpeed.Read(Moving.MaxWalkSpeed);
+	MoveOrder.Acceleration = bInertia ? HumanMotion::Locomotion::GetAcceleration(Profile->GetGait(EHMGait::Walk), Speed) : Owned.MaxAcceleration.Read(Moving.MaxAcceleration);
+	MoveOrder.Braking = bBraking ? HumanMotion::Locomotion::GetBrakingDeceleration(*Profile, Speed) : Owned.BrakingDeceleration.Read(Moving.BrakingDecelerationWalking);
+
+	FHMPreciseMoveSample Sample;
+	Sample.Location = FVector2D(Character->GetActorLocation());
+	Sample.Velocity = FVector2D(Moving.Velocity);
+	Sample.Yaw = Character->GetActorRotation().Yaw;
+	Sample.MaxSpeed = MoveOrder.MaxSpeed;
+	Sample.Acceleration = MoveOrder.Acceleration;
+	Sample.Braking = MoveOrder.Braking;
+	const FHMPreciseMoveOutput& Output = MoveOrder.Move.Update(Sample, DeltaTime);
+
+	Character->ConsumeMovementInputVector();
+	if (!Output.Input.IsNearlyZero())
+	{
+		Character->AddMovementInput(FVector(Output.Input, 0.0));
+	}
+	FRotator Rotation = Character->GetActorRotation();
+	if (!FMath::IsNearlyEqual(FRotator::NormalizeAxis(Output.Yaw - Rotation.Yaw), 0.0, UE_DOUBLE_KINDA_SMALL_NUMBER))
+	{
+		Rotation.Yaw = Output.Yaw;
+		Moving.MoveUpdatedComponent(FVector::ZeroVector, Rotation, false);
+	}
+	if (!MoveOrder.Move.IsActive())
+	{
+		EndMoveTo();
+	}
+}
+
 void UHMLocomotionComponent::UpdateInput(float DeltaTime)
 {
 	using namespace HumanMotion::LocomotionComponentPrivate;
@@ -1035,7 +1268,7 @@ void UHMLocomotionComponent::UpdateInput(float DeltaTime)
 
 	float Magnitude = Requested.IsNearlyZero() ? 0.0f : 1.0f;
 	InputResponse = Magnitude;
-	const bool bAnalog = IsActiveProfile() && IsFeatureEnabled(EHMLocomotionFeature::Inertia) && Profile->Analog.bEnabled;
+	const bool bAnalog = IsActiveProfile() && IsFeatureEnabled(EHMLocomotionFeature::Inertia) && Profile->Analog.bEnabled && !MoveOrder.bActive;
 	if (Magnitude > 0.0f && ReadMoveAction(Magnitude) && bAnalog)
 	{
 		InputResponse = HumanMotion::Locomotion::ShapeInput(Magnitude, Profile->Analog);
@@ -1056,7 +1289,11 @@ void UHMLocomotionComponent::UpdateInput(float DeltaTime)
 	EHMGait Stored = OwnerGait;
 	const bool bHasGait = UpdateOwnerGait(Stored);
 	EHMGait Chosen = OwnerGait;
-	if (bAnalog && !Movement->IsCrouching())
+	if (MoveOrder.bActive)
+	{
+		Chosen = EHMGait::Walk;
+	}
+	else if (bAnalog && !Movement->IsCrouching())
 	{
 		if (State.bHasInput)
 		{
@@ -1183,6 +1420,19 @@ bool UHMLocomotionComponent::TraceFloor(const FVector& Point, double Above, doub
 	return World && World->LineTraceSingleByChannel(OutHit, Start, End, GroundTraceChannel, GroundQuery) && !OutHit.bStartPenetrating;
 }
 
+bool UHMLocomotionComponent::IsOverhang(const FVector& Top) const
+{
+	using namespace HumanMotion::LocomotionComponentPrivate;
+
+	// Colisão simples: nela, um degrau maciço é um volume, e quem parte de dentro dele começa atravessado.
+	FCollisionQueryParams Query = GroundQuery;
+	Query.bTraceComplex = false;
+	const UWorld* World = GetWorld();
+	const FVector Start = Top - FVector::UpVector * BoardThickness;
+	FHitResult Hit;
+	return World && !World->LineTraceSingleByChannel(Hit, Start, Start - FVector::UpVector * RoomUnderBoard, GroundTraceChannel, Query);
+}
+
 void UHMLocomotionComponent::ForgetPath()
 {
 	bPathKnown = false;
@@ -1239,7 +1489,7 @@ void UHMLocomotionComponent::UpdateGround(float DeltaTime)
 			if (NumPoints > 0)
 			{
 				const double Rise = FMath::Abs(Height - Heights[NumPoints - 1]);
-				if (Rise > MaxStepRise)
+				if (Rise > MaxStepRise || (Height - Heights[NumPoints - 1] > CommonStepRise && IsOverhang(Hit.ImpactPoint)))
 				{
 					// Parede ou queda: o caminho a pé termina aqui.
 					break;
@@ -1281,6 +1531,7 @@ void UHMLocomotionComponent::UpdateFeet(float DeltaTime)
 	{
 		// O resultado da mesma avaliação que produziu a pose lida abaixo. O que o nó entrega no PreUpdate é o de um quadro antes dela.
 		BodyOutput = BodyNode->GetOutput();
+		BodyPose = BodyNode->GetPose();
 	}
 	const bool bWanted = IsActiveProfile() && State.bGrounded && (State.StairAlpha > 0.0f || bPathUneven)
 		&& (IsFeatureEnabled(EHMLocomotionFeature::FootStabilization) || IsFeatureEnabled(EHMLocomotionFeature::PelvisAdjustment));
@@ -1361,8 +1612,13 @@ void UHMLocomotionComponent::TraceFoot(const FFootRig& Rig, FFootTrack& Track, F
 	}
 
 	// O que passa da altura de um degrau é parede: o pé não vai por cima dela.
-	const double Highest = MaxStepRise / HeightScale;
-	if (Heights[0] - Heights[1] > Highest)
+	const auto IsWall = [&](int32 Index, int32 Beside)
+	{
+		const double Rise = (Heights[Index] - Heights[Beside]) * HeightScale;
+		return Rise > MaxStepRise
+			|| (Rise > CommonStepRise && IsOverhang(FVector(Points[Index].X, Points[Index].Y, FootReferenceHeight + Heights[Index] * HeightScale)));
+	};
+	if (IsWall(0, 1))
 	{
 		// Atrás do pé pode ser uma parede ou o piso em que ele está, à beira de uma queda: decide a altura em que a pose o deixou.
 		const double Posed = (Heel.Z - FootReferenceHeight) / HeightScale;
@@ -1372,9 +1628,9 @@ void UHMLocomotionComponent::TraceFoot(const FFootRig& Rig, FFootTrack& Track, F
 			Heights[Index] = bWallBehind ? Heights[1] : Heights[0];
 		}
 	}
-	Heights[1] = Heights[1] - Heights[0] > Highest ? Heights[0] : Heights[1];
-	Heights[2] = Heights[2] - Heights[1] > Highest ? Heights[1] : Heights[2];
-	Heights[3] = Heights[3] - Heights[2] > Highest ? Heights[2] : Heights[3];
+	Heights[1] = IsWall(1, 0) ? Heights[0] : Heights[1];
+	Heights[2] = IsWall(2, 1) ? Heights[1] : Heights[2];
+	Heights[3] = IsWall(3, 2) ? Heights[2] : Heights[3];
 
 	Ground.bValid = true;
 	Ground.HeelHeight = static_cast<float>(Heights[0]);
@@ -1650,10 +1906,18 @@ UHMLocomotionComponent::FStopClip UHMLocomotionComponent::ReadStopClip(float Del
 	}
 	const double Length = Sequence->GetPlayLength();
 	const double Time = FMath::Clamp(static_cast<double>(Player.GetCurrentAssetTime()), 0.0, Length);
-	const double NextTime = FMath::Clamp(Time + Player.GetPlayRate() * DeltaTime, Time, Length);
+	const double Advance = Player.GetPlayRate() * DeltaTime;
+	// A posição é interpolada em linha reta entre as chaves: num quadro mais curto que elas, a velocidade da raiz anda em degraus, e a
+	// cápsula frearia um quadro sim, outro não. A janela de uma chave em torno do quadro a devolve contínua.
+	const double Window = FMath::Max<double>(Advance, Sequence->GetSamplingFrameRate().AsInterval());
+	const double Start = Time + 0.5 * (Advance - Window);
+	const double From = FMath::Max(Start, 0.0);
+	const double To = FMath::Clamp(Start + Window, From, Length);
+	// Antes do começo não há animação, e a janela encolhe; depois do fim ela está parada, e isso conta.
+	const double Covered = Start + Window - From;
 	const FVector Scale = Mesh->GetComponentScale();
 	const FVector Remaining = Sequence->ExtractRootMotionFromRange(Time, Length, FAnimExtractContext()).GetTranslation() * Scale;
-	const FVector Step = Sequence->ExtractRootMotionFromRange(Time, NextTime, FAnimExtractContext()).GetTranslation() * Scale;
+	const FVector Step = Sequence->ExtractRootMotionFromRange(From, To, FAnimExtractContext()).GetTranslation() * Scale * (Covered > 0.0 ? Advance / Covered : 0.0);
 	if (!Remaining.ContainsNaN() && !Step.ContainsNaN())
 	{
 		Clip.Animation = Sequence;
@@ -1668,6 +1932,7 @@ void UHMLocomotionComponent::UpdateStop(float DeltaTime)
 	using namespace HumanMotion::LocomotionComponentPrivate;
 
 	const float Speed = State.CurrentSpeed;
+	StrideTraveled = Speed < RestSpeed ? 0.0f : StrideTraveled + Speed * LastDeltaTime;
 	if (State.bHasInput || !State.bGrounded)
 	{
 		Stop = FStopTracker();
@@ -1679,6 +1944,7 @@ void UHMLocomotionComponent::UpdateStop(float DeltaTime)
 			// Clock ainda não avançou: é o instante em que esta posição e esta velocidade foram produzidas.
 			Stop.bActive = true;
 			Stop.StartTime = Clock;
+			Stop.Commitment = HumanMotion::Locomotion::GetStrideCommitment(StrideTraveled);
 		}
 	}
 	else if (Speed < RestSpeed)
@@ -1694,7 +1960,7 @@ void UHMLocomotionComponent::UpdateStop(float DeltaTime)
 	}
 
 	// Agachado, a frenagem é a do dono: casar com a animação só diria ao HUD o que não aconteceu.
-	if (Stop.bActive && IsActiveProfile() && IsFeatureEnabled(EHMLocomotionFeature::Braking) && !Movement->IsCrouching())
+	if (Stop.bActive && IsActiveProfile() && IsFeatureEnabled(EHMLocomotionFeature::Braking) && !Movement->IsCrouching() && !MoveOrder.bActive)
 	{
 		if (Stop.BaseDeceleration <= 0.0f)
 		{
@@ -1703,13 +1969,15 @@ void UHMLocomotionComponent::UpdateStop(float DeltaTime)
 		}
 		if (Profile->Braking.bMatchStopAnimation)
 		{
+			FHMBrakingSettings Braking = Profile->Braking;
+			Braking.MinMatchScale = FMath::Lerp(1.0f, FMath::Min(Braking.MinMatchScale, 1.0f), Stop.Commitment);
 			// O tempo da animação, a posição e a velocidade são todos do fim do quadro anterior.
 			const FStopClip Clip = ReadStopClip(DeltaTime);
 			const bool bNewClip = Clip.Animation && Clip.Animation != Stop.MatchedAnimation.Get();
 			const bool bRestarted = bNewClip || (Clip.Animation && Stop.bFollowing && !Stop.Follower.IsContinuous(Clip.Remaining));
 			if (bRestarted)
 			{
-				Stop.bFollowing = Stop.Follower.Begin(Speed, Clip.Remaining, Clip.Step, Stop.BaseDeceleration, Profile->Braking, DeltaTime);
+				Stop.bFollowing = Stop.Commitment >= 1.0f && Stop.Follower.Begin(Speed, Clip.Remaining, Clip.Step, Stop.BaseDeceleration, Braking, DeltaTime);
 				Stop.FollowStart = Stop.Traveled;
 				Stop.MatchedAnimation = Clip.Animation;
 				Stop.bMatched = true;
@@ -1723,14 +1991,14 @@ void UHMLocomotionComponent::UpdateStop(float DeltaTime)
 				const float Traveled = Stop.Traveled - Stop.FollowStart;
 				Stop.FollowSpeed = Stop.Follower.Update(Speed, Clip.Remaining, Clip.Step, Traveled, DeltaTime);
 				// A previsão de trajetória supõe desaceleração constante: recebe a que para no mesmo lugar.
-				Stop.Deceleration = HumanMotion::Locomotion::MatchBraking(Speed, Stop.Follower.GetDistanceLeft(Traveled), Stop.BaseDeceleration, Profile->Braking);
+				Stop.Deceleration = HumanMotion::Locomotion::MatchBraking(Speed, Stop.Follower.GetDistanceLeft(Traveled), Stop.BaseDeceleration, Braking);
 			}
 			else if (bRestarted)
 			{
 				// A animação está em outra velocidade, ou longe demais do perfil: casa só a distância. O CharacterMovement freia antes de
 				// mover e, com passo dt, percorre v²/2a - v·dt/2: somar esse meio passo faz a parada cair no mesmo lugar em qualquer taxa
 				// de quadros.
-				Stop.Deceleration = HumanMotion::Locomotion::MatchBraking(Speed, Clip.Remaining + 0.5f * Speed * DeltaTime, Stop.BaseDeceleration, Profile->Braking);
+				Stop.Deceleration = HumanMotion::Locomotion::MatchBraking(Speed, Clip.Remaining + 0.5f * Speed * DeltaTime, Stop.BaseDeceleration, Braking);
 			}
 		}
 	}
@@ -1742,7 +2010,7 @@ void UHMLocomotionComponent::UpdateStop(float DeltaTime)
 		Stop.bFollowing = false;
 		Stop.MatchedAnimation.Reset();
 	}
-	Stop.bWaiting = WaitForStep();
+	Stop.bWaiting = !MoveOrder.bActive && WaitForStep();
 	State.bBraking = Stop.bActive;
 	State.bStopMatched = Stop.bMatched;
 }
@@ -1773,6 +2041,20 @@ void UHMLocomotionComponent::UpdateMovement(float DeltaTime)
 
 	UCharacterMovementComponent& Moving = *Movement;
 	const float Speed = State.CurrentSpeed;
+	if (MoveOrder.bActive)
+	{
+		Pivot.bActive = false;
+		Owned.MaxWalkSpeed.Override(Moving.MaxWalkSpeed, MoveOrder.MaxSpeed);
+		Owned.MinAnalogWalkSpeed.Override(Moving.MinAnalogWalkSpeed, 0.0f);
+		Owned.MaxAcceleration.Override(Moving.MaxAcceleration, MoveOrder.Acceleration);
+		Owned.BrakingDeceleration.Override(Moving.BrakingDecelerationWalking, MoveOrder.Braking);
+		Owned.BrakingFrictionFactor.Override(Moving.BrakingFrictionFactor, 0.0f);
+		Owned.GroundFriction.Release(Moving.GroundFriction);
+		State.DesiredSpeed = State.bHasInput ? MoveOrder.MaxSpeed * MovementInputScale : 0.0f;
+		State.BrakingDeceleration = Moving.BrakingDecelerationWalking;
+		State.PredictedStopDistance = Locomotion::GetStopDistance(Speed, MoveOrder.Braking);
+		return;
+	}
 	const float OwnerMaxSpeed = Owned.MaxWalkSpeed.Read(Moving.MaxWalkSpeed);
 	const float OwnerBraking = Owned.BrakingDeceleration.Read(Moving.BrakingDecelerationWalking);
 	if (!State.bHasInput && State.bGrounded)
@@ -1797,7 +2079,7 @@ void UHMLocomotionComponent::UpdateMovement(float DeltaTime)
 		const FHMGaitSettings& Gait = Profile->GetGait(State.Gait);
 		// Sem entrada a velocidade máxima não age, mas a previsão e o Animation Blueprint a leem: mantém a da marcha.
 		const float Response = State.bHasInput ? InputResponse : 1.0f;
-		const float GaitSpeed = Locomotion::GetGaitSpeed(Gait, State.Gait, Response, Profile->Analog);
+		const float GaitSpeed = Locomotion::GetGaitSpeed(Gait, State.Gait, Response, Profile->Analog, OwnerGait == EHMGait::Walk);
 		const float Reference = GetReferenceSpeed(OwnerGait);
 		// O dono já reduziu a própria velocidade de lado e de costas: aplicar uma razão conserva essa proporção.
 		float DirectionalSpeed = Reference > 0.0f ? OwnerMaxSpeed * GaitSpeed / Reference : GaitSpeed;
@@ -1885,6 +2167,13 @@ void UHMLocomotionComponent::UpdateMovement(float DeltaTime)
 	}
 	if (!Pivot.bActive)
 	{
+		if (State.bHasInput && Speed > DesiredSpeed * 1.01f && !Direction.IsNearlyZero() && !Character->IsPlayingRootMotion())
+		{
+			const float TurnFriction = Locomotion::GetTurnFriction(Profile->GetGait(Locomotion::FindGaitOfSpeed(*Profile, Speed)), Speed, State.TurnAngle);
+			const FVector2D Turned = Locomotion::StepTurn(Velocity, Direction, TurnFriction, DeltaTime);
+			Moving.Velocity.X = Turned.X;
+			Moving.Velocity.Y = Turned.Y;
+		}
 		return;
 	}
 
@@ -1961,7 +2250,7 @@ void UHMLocomotionComponent::UpdateIdle(float DeltaTime)
 	State.IdleTime = bStill ? State.IdleTime + DeltaTime : 0.0f;
 
 	UAnimInstance* Instance = ConfiguredInstance.Get();
-	const bool bAllowed = bStill && Instance && IsActiveProfile() && IsFeatureEnabled(EHMLocomotionFeature::IdleVariations)
+	const bool bAllowed = bStill && !bIdleBreaksHeld && Instance && IsActiveProfile() && IsFeatureEnabled(EHMLocomotionFeature::IdleVariations)
 		&& !Movement->IsCrouching() && !Profile->Idle.Breaks.IsEmpty() && !Profile->Idle.BreakSlot.IsNone();
 	if (!bAllowed)
 	{
@@ -2034,7 +2323,9 @@ void UHMLocomotionComponent::BuildBodyInput(float DeltaTime)
 	for (int32 Index = 0; Index < static_cast<int32>(EHMLocomotionFeature::Count); ++Index)
 	{
 		const float Goal = IsFeatureEnabled(static_cast<EHMLocomotionFeature>(Index)) ? 1.0f : 0.0f;
-		FeatureWeights[Index] = ApproachWeight(FeatureWeights[Index], Goal, WeightTimeConstant, DeltaTime);
+		// Um braço estendido está longe da animação: ele sai em rampa, suavizada ao usar o peso. A exponencial arrancaria com a mão num quadro.
+		FeatureWeights[Index] = Index == static_cast<int32>(EHMLocomotionFeature::BodyControl) ? FMath::FInterpConstantTo(FeatureWeights[Index], Goal, DeltaTime, 1.0f / ControlFadeTime)
+			: ApproachWeight(FeatureWeights[Index], Goal, WeightTimeConstant, DeltaTime);
 	}
 	const auto GetWeight = [this](EHMLocomotionFeature Feature) { return FeatureWeights[static_cast<int32>(Feature)]; };
 
@@ -2084,7 +2375,7 @@ void UHMLocomotionComponent::UpdateComponentSpaceInput()
 	BodyInput.Forward = Forward.IsZero() ? BodyInput.Forward : Forward;
 
 	BodyInput.Controls.Reset();
-	const float ControlWeight = FeatureWeights[static_cast<int32>(EHMLocomotionFeature::BodyControl)];
+	const float ControlWeight = FMath::SmoothStep(0.0f, 1.0f, FeatureWeights[static_cast<int32>(EHMLocomotionFeature::BodyControl)]);
 	const UHMBodyControlComponent* Control = BodyControl.Get();
 	if (Control && ControlWeight > 0.0f)
 	{
@@ -2113,6 +2404,8 @@ void UHMLocomotionComponent::HandleMovementUpdated(float /*DeltaSeconds*/, FVect
 		return;
 	}
 	UpdateComponentSpaceInput();
+	// No quadro do pulo, os pés já não podem ficar presos ao chão.
+	BodyInput.bGrounded = Movement.IsValid() && Movement->IsMovingOnGround();
 
 	// Ao subir um degrau a cápsula salta a altura dele neste quadro, e as alturas foram medidas a partir da posição anterior.
 	const double Height = MeshComponent->GetComponentLocation().Z;

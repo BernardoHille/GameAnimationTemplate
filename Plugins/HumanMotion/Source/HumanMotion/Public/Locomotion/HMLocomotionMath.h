@@ -40,8 +40,11 @@ namespace HumanMotion::Locomotion
 		float BelowTime = 0.0f;
 	};
 
-	/** Velocidade desejada na marcha para a resposta da alavanca. Contínua dentro da marcha: de MinSpeed a Speed. */
-	HUMANMOTION_API float GetGaitSpeed(const FHMGaitSettings& Gait, EHMGait GaitType, float Response, const FHMAnalogSettings& Settings);
+	/**
+	 * Velocidade desejada na marcha para a resposta da alavanca. Contínua dentro da marcha: de MinSpeed a Speed. Com bWalkOnly o jogador
+	 * travou a caminhada: ela usa o curso inteiro, em vez de saturar onde começaria a corrida.
+	 */
+	HUMANMOTION_API float GetGaitSpeed(const FHMGaitSettings& Gait, EHMGait GaitType, float Response, const FHMAnalogSettings& Settings, bool bWalkOnly = false);
 
 	/** Fração da velocidade para um deslocamento a AngleDegrees da frente do corpo, sem saltos entre as direções. */
 	HUMANMOTION_API float GetDirectionalScale(const FHMGaitSettings& Gait, float AngleDegrees);
@@ -51,6 +54,15 @@ namespace HumanMotion::Locomotion
 
 	/** Atrito que respeita o limite de aceleração lateral. O termo de giro do CharacterMovement vale 2·f·v·sen(θ/2). */
 	HUMANMOTION_API float GetTurnFriction(const FHMGaitSettings& Gait, float Speed, float AngleDegrees);
+
+	/** Marcha a que uma velocidade pertence: a mais lenta que a alcança. */
+	HUMANMOTION_API EHMGait FindGaitOfSpeed(const UHMCharacterLocomotionProfile& Profile, float Speed);
+
+	/**
+	 * O termo de giro do CharacterMovement, que ele próprio pula enquanto a velocidade passa do limite. Sem isto, quem reduz a marcha
+	 * numa curva só muda de direção pela aceleração, e segue reto por meio segundo. Direction unitário.
+	 */
+	HUMANMOTION_API FVector2D StepTurn(const FVector2D& Velocity, const FVector2D& Direction, float Friction, float DeltaSeconds);
 
 	/**
 	 * Um passo da virada em ângulo fechado: a velocidade anda em linha reta até a pedida, a Deceleration enquanto perde módulo e a
@@ -84,7 +96,13 @@ namespace HumanMotion::Locomotion
 	/** v²/2a. Zero se algum valor não servir. */
 	HUMANMOTION_API float GetStopDistance(float Speed, float Deceleration);
 
-	/** Frenagem que para em Distance, dentro dos limites em torno de Base. */
+	/**
+	 * Quanto da primeira passada já foi dado, 0..1, depois de Traveled cm desde o repouso. As animações de parada terminam uma passada:
+	 * num toque curto não há o que terminar, e casar com elas só alongaria a frenagem declarada no perfil.
+	 */
+	HUMANMOTION_API float GetStrideCommitment(float Traveled);
+
+	/** Frenagem que para em Distance, dentro dos limites em torno de Base. Longe demais para isso, volta aos poucos a Base. */
 	HUMANMOTION_API float MatchBraking(float Speed, float Distance, float Base, const FHMBrakingSettings& Settings);
 
 	/**

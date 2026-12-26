@@ -252,6 +252,13 @@ struct HUMANMOTION_API FHMFootContactSettings
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Feet", meta = (ClampMin = "0", ClampMax = "30", Units = "cm"))
 	float MaxReach = 10.0f;
 
+	/**
+	 * Quanto o pé se ergue quando a trava desiste e a animação o leva embora ainda apoiado: vira um passo curto, em vez de raspar no chão.
+	 * Zero = não erguer.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Feet", meta = (ClampMin = "0", ClampMax = "12", Units = "cm"))
+	float StepOutLift = 0.0f;
+
 	/** Frequência das molas ao subir e ao descer o pé. rad/s. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Feet", meta = (ClampMin = "1", ClampMax = "80"))
 	float RaiseFrequency = 32.0f;

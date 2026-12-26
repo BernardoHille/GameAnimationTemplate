@@ -193,6 +193,47 @@ struct HUMANMOTION_API FHMBodyMechanicsInput
 	FHMFootGround RightFoot;
 
 	FHMBodyControlSnapshot Controls;
+	/** Alguém precisa das articulações: o nó as copia em FHMBodyPoseSample. */
+	bool bSamplePose = false;
+};
+
+/**
+ * Articulações da pose antes de qualquer controle de região, no referencial do componente da malha. Quem planeja um movimento parte
+ * daqui: medir a pose já alterada por ele mesmo faria o plano perseguir o próprio efeito.
+ */
+struct HUMANMOTION_API FHMBodyPoseSample
+{
+	struct FArm
+	{
+		bool bValid = false;
+		FVector Clavicle = FVector::ZeroVector;
+		FVector Shoulder = FVector::ZeroVector;
+		FVector Elbow = FVector::ZeroVector;
+		FTransform Hand = FTransform::Identity;
+	};
+
+	struct FLeg
+	{
+		FVector Hip = FVector::ZeroVector;
+		FVector Knee = FVector::ZeroVector;
+		FVector Ankle = FVector::ZeroVector;
+		/** Pontas da sola. Iguais ao tornozelo se o esqueleto não tem a ponta do pé. */
+		FVector Heel = FVector::ZeroVector;
+		FVector Toe = FVector::ZeroVector;
+	};
+
+	bool bValid = false;
+	/** Frente do corpo com que a pose foi montada. */
+	FVector Forward = FVector::YAxisVector;
+	FVector Pelvis = FVector::ZeroVector;
+	TArray<FVector, TInlineAllocator<8>> Spine;
+	FVector Neck = FVector::ZeroVector;
+	FVector Head = FVector::ZeroVector;
+	/** Para onde o rosto está voltado. */
+	FVector Facing = FVector::YAxisVector;
+	/** 0 = esquerdo, 1 = direito. */
+	FArm Arms[2];
+	FLeg Legs[2];
 };
 
 /** O que o nó de pose fez no último quadro avaliado. Só para HUD, telemetria e testes. */

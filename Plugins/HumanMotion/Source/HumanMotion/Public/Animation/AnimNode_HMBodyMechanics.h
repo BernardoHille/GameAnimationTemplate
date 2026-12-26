@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Animation/AnimTypes.h"
+#include "Animation/HMBodyMechanicsSolver.h"
 #include "BoneControllers/AnimNode_SkeletalControlBase.h"
 #include "Locomotion/HMCharacterLocomotionProfile.h"
 #include "Locomotion/HMLocomotionMath.h"
@@ -41,9 +42,10 @@ struct HUMANMOTION_API FHMLimbBones
  * Camada procedural do corpo: recebe a pose final da animação e corrige postura, inclinação, contrarrotação, respiração, pés em
  * degraus e regiões controladas por outros sistemas. Um nó só, para haver uma leitura e uma escrita de pose.
  *
- * Ordem: tronco e pelve -> cabeça -> pés (que voltam ao lugar de onde a pelve os tirou) -> controle corporal.
+ * Ordem: tronco e pelve -> cabeça -> [cópia das articulações] -> pelve e tronco dos controles -> pés, que voltam ao lugar de onde a
+ * pelve os tirou -> olhar, giros e mãos dos controles.
  * Os dados chegam por cópia em PreUpdate, na game thread. A avaliação não toca em ator nem componente.
- * Com peso zero devolve a pose recebida, bit a bit.
+ * Com peso zero e sem controles devolve a pose recebida, bit a bit. Os controles não dependem do perfil: valem também no Original.
  */
 USTRUCT(BlueprintInternalUseOnly)
 struct HUMANMOTION_API FAnimNode_HMBodyMechanics : public FAnimNode_SkeletalControlBase
@@ -103,6 +105,7 @@ struct HUMANMOTION_API FAnimNode_HMBodyMechanics : public FAnimNode_SkeletalCont
 
 	/** Resultado da última avaliação. Só na game thread, com a avaliação paralela terminada. */
 	const FHMBodyMechanicsOutput& GetOutput() const { return LastOutput; }
+	const FHMBodyPoseSample& GetPose() const { return LastPose; }
 
 private:
 	virtual void InitializeBoneReferences(const FBoneContainer& RequiredBones) override;
@@ -112,6 +115,13 @@ private:
 	{
 		bool bValid = false;
 		double Value = 0.0;
+	};
+
+	/** Bola do pé no quadro anterior, no mundo. */
+	struct FFootTrack
+	{
+		bool bValid = false;
+		FVector Ball = FVector::ZeroVector;
 	};
 
 	/** Estado que passa de um quadro para o outro. Tudo aqui é zerado em ResetState. */
@@ -132,6 +142,10 @@ private:
 		HumanMotion::Locomotion::FCriticalSpring RightSlide;
 		FFootHeight LeftHeight;
 		FFootHeight RightHeight;
+		FFootTrack LeftTrack;
+		FFootTrack RightTrack;
+		HumanMotion::BodyMechanics::FFootPlant LeftPlant;
+		HumanMotion::BodyMechanics::FFootPlant RightPlant;
 		/** 0 = no chão, 1 = no ar. bGrounded muda de um quadro para o outro; o corpo, não. */
 		HumanMotion::Locomotion::FCriticalSpring Airborne;
 		/**
@@ -142,6 +156,9 @@ private:
 		float LastIdleTime = 0.0f;
 		FQuat HeadReference = FQuat::Identity;
 		bool bHasHeadReference = false;
+		/** Giro da mão até a orientação pedida, por lado. Ver TurnToward. */
+		FQuat HandTurns[2] = { FQuat::Identity, FQuat::Identity };
+		bool bHandTurning[2] = { false, false };
 	};
 
 	/** Posições de um membro na cadeia de trabalho. INDEX_NONE = o esqueleto, ou este LOD, não tem o osso. */
@@ -180,6 +197,9 @@ private:
 		FLimbSlots RightLeg;
 		FSoleOffsets LeftSole;
 		FSoleOffsets RightSole;
+		/** Frente e topo do corpo na pose de referência, vistos da cabeça e da vértebra mais alta. */
+		FQuat FaceInHead = FQuat::Identity;
+		FQuat FaceInChest = FQuat::Identity;
 	};
 
 	/** Dados que só existem durante uma avaliação. */
@@ -194,10 +214,18 @@ private:
 	void UpdateDynamics(const FEvaluation& Evaluation);
 	void ApplyTrunk(FEvaluation& Evaluation);
 	void StabilizeHead(FEvaluation& Evaluation);
+	/** Prende os pés onde estão, se algum controle pede. */
+	void PlantFeet(FEvaluation& Evaluation);
 	void ApplyLegs(FEvaluation& Evaluation);
-	/** Os giros da pelve vão antes das pernas, que devolvem os pés ao lugar; o resto vai depois. */
+	void SamplePose(const FEvaluation& Evaluation);
+	/** O que move a pelve vai antes das pernas, que devolvem os pés ao lugar; o resto vai depois. */
 	void ApplyControls(FEvaluation& Evaluation, bool bPelvis);
-	void ApplyEffector(FEvaluation& Evaluation, const FHMResolvedBodyControl& Control, double ControlWeight) const;
+	/** Pelve deslocada e tronco girado pelos controles, somados. */
+	void ApplyBodyControls(FEvaluation& Evaluation);
+	void ApplyGaze(FEvaluation& Evaluation, const FHMResolvedBodyControl& Control, double ControlWeight) const;
+	void ApplyEffector(FEvaluation& Evaluation, const FHMResolvedBodyControl& Control, double ControlWeight);
+	/** Divide um giro entre o pescoço e a cabeça. */
+	void TurnHead(FEvaluation& Evaluation, const FQuat& Rotation) const;
 
 	/** Cópias feitas em PreUpdate. */
 	FHMBodyMechanicsInput Input;
@@ -211,6 +239,7 @@ private:
 
 	/** Resultado da última avaliação. */
 	FHMBodyMechanicsOutput LastOutput;
+	FHMBodyPoseSample LastPose;
 
 	TWeakObjectPtr<UHMLocomotionComponent> Component;
 	double NextSearchSeconds = 0.0;

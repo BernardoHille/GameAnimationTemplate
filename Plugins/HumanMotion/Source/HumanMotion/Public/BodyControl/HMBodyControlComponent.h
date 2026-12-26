@@ -57,6 +57,10 @@ public:
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|BodyControl")
 	TArray<FHMBodyControlStatus> GetAllControls() const;
 
+	/** Um pedido novo nesta região teria efeito já? Except = um pedido seu que ele substituiria. */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|BodyControl")
+	bool IsRegionFree(EHMBodyRegion Region, EHMBodyControlMode Mode, int32 Priority, FHMBodyControlHandle Except) const;
+
 	/** Peso com que a região está sendo substituída. 0 = só locomoção. */
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|BodyControl")
 	float GetRegionWeight(EHMBodyRegion Region) const;

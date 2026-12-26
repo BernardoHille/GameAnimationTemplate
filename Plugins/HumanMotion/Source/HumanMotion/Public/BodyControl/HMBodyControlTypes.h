@@ -122,6 +122,67 @@ struct HUMANMOTION_API FHMBodyControlTarget
 	/** Para onde o cotovelo aponta, no referencial do ator. Zero = manter o plano atual do braço. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
 	FVector ElbowDirection = FVector::ZeroVector;
+
+	/**
+	 * Onde a mão está entre o lugar que a animação lhe dá (0) e EffectorLocation (1). Quem conduz um alcance move a mão por aqui; o peso
+	 * do pedido fica para a disputa com outros sistemas.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (ClampMin = "0", ClampMax = "1"))
+	float EffectorAlpha = 1.0f;
+
+	/** O mesmo para a orientação, que pode chegar antes ou depois da posição. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (ClampMin = "0", ClampMax = "1"))
+	float EffectorRotationAlpha = 1.0f;
+
+	/**
+	 * Quanto o punho pode dobrar em relação ao antebraço antes de a mão ceder e ir com ele. Zero = sem limite. É para o caminho: na
+	 * chegada, a orientação pedida só é cumprida se couber aqui.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (ClampMin = "0", ClampMax = "180", Units = "deg"))
+	float WristRange = 0.0f;
+
+	/** Direção dos dedos nos eixos do osso da mão. Só importa com WristRange. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	FVector FingerAxis = FVector::ForwardVector;
+
+	/** Desvio da reta entre os dois lugares, no referencial de EffectorLocation. Dá a curva do caminho. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (Units = "cm"))
+	FVector EffectorOffset = FVector::ZeroVector;
+
+	/** Usa ShoulderOffset em vez da ajuda automática da clavícula. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	bool bUseShoulderOffset = false;
+
+	/** Quanto a clavícula leva o ombro, a partir de onde o tronco o põe, no referencial do ator. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (Units = "cm"))
+	FVector ShoulderOffset = FVector::ZeroVector;
+
+	/**
+	 * Giro do tronco inteiro, repartido entre pelve e coluna, no referencial do ator: X = inclinar para a direita, Y = para a frente,
+	 * Z = virar para a direita. Os braços livres continuam pendurados. Só nas regiões Root, Spine e Chest. graus.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	FVector TrunkTurn = FVector::ZeroVector;
+
+	/** Deslocamento da pelve com os pés no lugar, no referencial do ator. Só nas regiões Root e Pelvis. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (Units = "cm"))
+	FVector PelvisOffset = FVector::ZeroVector;
+
+	/** Prende os pés onde estão no mundo, mesmo que o clipe de repouso troque. Só nas regiões Root e Pelvis, e com o personagem parado. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	bool bPlantFeet = false;
+
+	/** Volta o rosto para GazeLocation. Só na região Head. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	bool bUseGaze = false;
+
+	/** No mundo ou no referencial do ator, conforme bWorldSpace. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	FVector GazeLocation = FVector::ZeroVector;
+
+	/** Até onde a cabeça se volta em relação ao tórax: para os lados, para cima e para baixo. graus. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	FVector GazeLimits = FVector(60.0, 38.0, 48.0);
 };
 
 /** Pedido de controle de uma região. */
@@ -223,6 +284,21 @@ struct HUMANMOTION_API FHMResolvedBodyControl
 	bool bUseEffectorRotation = false;
 	FQuat EffectorRotation = FQuat::Identity;
 	FVector ElbowDirection = FVector::ZeroVector;
+	float EffectorAlpha = 1.0f;
+	float EffectorRotationAlpha = 1.0f;
+	float WristRange = 0.0f;
+	FVector FingerAxis = FVector::ForwardVector;
+	FVector EffectorOffset = FVector::ZeroVector;
+	bool bUseShoulderOffset = false;
+	FVector ShoulderOffset = FVector::ZeroVector;
+	/** No referencial do corpo, e não no da malha: é o de FBodyFrame::MakeTurn. */
+	FVector TrunkTurn = FVector::ZeroVector;
+	/** No referencial do componente da malha. */
+	FVector PelvisOffset = FVector::ZeroVector;
+	bool bPlantFeet = false;
+	bool bUseGaze = false;
+	FVector GazeLocation = FVector::ZeroVector;
+	FVector GazeLimits = FVector::ZeroVector;
 	/** Giros no referencial do componente da malha. */
 	TArray<TPair<FName, FQuat>, TInlineAllocator<4>> BoneRotations;
 };

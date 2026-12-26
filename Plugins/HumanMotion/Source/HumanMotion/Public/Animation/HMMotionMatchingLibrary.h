@@ -57,6 +57,21 @@ public:
 	static FTransformTrajectory BendTrajectory(const FTransformTrajectory& Trajectory, float TurnRate, float MaxAngle = 90.0f);
 
 	/**
+	 * Faz o futuro da trajetória terminar numa parada já planejada: o que falta andar e em quanto tempo, com frenagem constante. A previsão
+	 * da engine supõe que a entrada continua, e o Motion Matching só veria a parada com o corpo já parado e o pé ainda no meio da passada.
+	 * Só encurta. Tempo zero devolve a trajetória como veio.
+	 */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|MotionMatching", meta = (BlueprintThreadSafe))
+	static FTransformTrajectory StopTrajectory(const FTransformTrajectory& Trajectory, float StopDistance, float StopTime);
+
+	/**
+	 * Faz a frente prevista girar Angle graus em Time segundos, sem mexer nas posições. Parado, a engine prevê que a cápsula continua como
+	 * está, e o Motion Matching escolheria a virada mais curta para um giro que ainda vai crescer.
+	 */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|MotionMatching", meta = (BlueprintThreadSafe))
+	static FTransformTrajectory TurnTrajectory(const FTransformTrajectory& Trajectory, float Angle, float Time);
+
+	/**
 	 * Etiquetas do banco completadas pela situação que o conjunto lhe dá. O Animation Blueprint do template decide apoio dos pés e
 	 * partidas pelas etiquetas Stops e Pivots, e nem todo banco as traz.
 	 */

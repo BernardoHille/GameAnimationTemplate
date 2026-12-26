@@ -8,6 +8,11 @@ namespace HumanMotion::BodyMechanicsSolverPrivate
 	/** Peso da direção de reserva da dobra, em cm de afastamento do joelho, e o afastamento a partir do qual ela não entra. */
 	constexpr double BendRegularization = 0.05;
 	constexpr double BendCertain = 0.2;
+	/** Quanto o punho ainda cede depois do que lhe foi dado. graus. */
+	constexpr double WristSlack = 15.0;
+	/** Quanto o cotovelo de um braço à frente do corpo vai para fora e para baixo, em relação a ir para trás. */
+	constexpr double ElbowOutward = 0.6;
+	constexpr double ElbowDownward = 0.5;
 	/** Menor distância entre raiz e ponta, em relação ao comprimento: dobra além disso dobraria o membro sobre si mesmo. */
 	constexpr double MinReachRatio = 0.2;
 
@@ -21,9 +26,27 @@ namespace HumanMotion::BodyMechanicsSolverPrivate
 	constexpr double PlantStart = 0.5;
 	constexpr double PlantFull = 0.7;
 	constexpr double ClearanceFullSpeed = 60.0;
-	/** Quanto o pé apoiado pode andar para sair de uma quina. Mais do que isso, ele está mesmo sobre o degrau de cima. */
-	constexpr double SlideFull = 9.0;
-	constexpr double SlideNone = 12.0;
+	/** Um pé bem apoiado fica abaixo de 20 cm/s; o que a trava soltou passa de 150. cm/s. */
+	constexpr double StepOutStart = 60.0;
+	constexpr double StepOutFull = 180.0;
+	/**
+	 * Quanto o pé apoiado pode andar para sair de uma quina: para começar e, já saindo, para desistir. Mais do que isso, ele está mesmo
+	 * sobre o degrau de cima. Uma coisa ou outra: a meio caminho entre as duas ele pararia no ar.
+	 */
+	constexpr double MaxSlideStart = 10.0;
+	constexpr double MaxSlide = 13.0;
+	constexpr double MinSlide = 0.5;
+	/** Quanto a pose recebida pode se afastar de um pé preso antes de ele ir com ela. cm e graus. */
+	constexpr double MaxPlantDistance = 14.0;
+	constexpr double MaxPlantAngle = 40.0;
+
+	/**
+	 * Repartição de um giro do tronco, por eixo: X = lateral, Y = flexão, Z = em torno da vertical. Quem se inclina para a mesa dobra o
+	 * quadril tanto quanto a coluna; quem se vira com os pés parados gira o tórax, porque a lombar quase não gira nesse eixo.
+	 */
+	const FVector PelvisTrunkShare(0.2, 0.5, 0.25);
+	const FVector LumbarTrunkWeight(1.0, 1.0, 0.25);
+	const FVector ThoracicTrunkWeight(0.6, 0.25, 1.0);
 
 	FVector RejectFrom(const FVector& Vector, const FVector& Axis)
 	{
@@ -107,7 +130,36 @@ namespace HumanMotion::BodyMechanics
 		return FVector::Dist(Upper.GetLocation(), Lower.GetLocation()) + FVector::Dist(Lower.GetLocation(), End.GetLocation());
 	}
 
-	void SolveLimb(FLimbPose& Limb, const FVector& UpperLocation, const FVector& Target, const FVector& FallbackBend, const FVector& Pole, double PoleWeight)
+	FElbowFrame FElbowFrame::Make(const FBodyFrame& Axes, bool bLeft)
+	{
+		using namespace HumanMotion::BodyMechanicsSolverPrivate;
+
+		FElbowFrame Frame;
+		Frame.RestAxis = (Axes.Forward - Axes.Up).GetSafeNormal();
+		Frame.RestBend = RejectFrom((bLeft ? -ElbowOutward : ElbowOutward) * Axes.Right - Axes.Forward - ElbowDownward * Axes.Up, Frame.RestAxis).GetSafeNormal();
+		return Frame;
+	}
+
+	FVector FElbowFrame::GetNaturalBend(const FVector& Axis) const
+	{
+		return FQuat::FindBetweenNormals(RestAxis, Axis).RotateVector(RestBend);
+	}
+
+	double FElbowFrame::GetSwivel(const FVector& Axis, const FVector& Bend) const
+	{
+		using namespace HumanMotion::BodyMechanicsSolverPrivate;
+
+		const FVector Natural = GetNaturalBend(Axis);
+		const FVector Side = RejectFrom(Bend, Axis);
+		return Side.SizeSquared() > UE_DOUBLE_SMALL_NUMBER ? FMath::Atan2((Natural ^ Side) | Axis, Natural | Side) : 0.0;
+	}
+
+	FVector FElbowFrame::GetBend(const FVector& Axis, double Swivel) const
+	{
+		return FQuat(Axis, Swivel).RotateVector(GetNaturalBend(Axis));
+	}
+
+	void SolveLimb(FLimbPose& Limb, const FVector& UpperLocation, const FVector& Target, const FVector& FallbackBend, const FElbowGoal* Goal)
 	{
 		using namespace HumanMotion::BodyMechanicsSolverPrivate;
 
@@ -136,11 +188,13 @@ namespace HumanMotion::BodyMechanics
 		const FVector Offset = RejectFrom(Joint - Root, OldAxis);
 		const FVector Reserve = RejectFrom(FallbackBend, OldAxis).GetSafeNormal() * (BendRegularization * FMath::Max(0.0, 1.0 - Offset.Size() / BendCertain));
 		FVector Bend = Swing.RotateVector((Offset + Reserve).GetSafeNormal());
-		const FVector PoleBend = RejectFrom(Pole, NewAxis).GetSafeNormal();
-		if (PoleWeight > 0.0 && !PoleBend.IsZero())
+		if (Goal && Goal->Weight > 0.0)
 		{
-			const double Angle = FMath::Atan2((Bend ^ PoleBend) | NewAxis, Bend | PoleBend);
-			const FQuat Swivel(NewAxis, Angle * FMath::Min(PoleWeight, 1.0));
+			// Medido onde a animação deixou o braço. Levado até a direção nova, esse ângulo pode passar de meia volta no meio do caminho,
+			// e o cotovelo saltaria para o outro lado.
+			const double Received = Goal->Frame.GetSwivel(OldAxis, (Offset + Reserve).GetSafeNormal());
+			const FVector Wanted = Goal->Frame.GetBend(NewAxis, FMath::Lerp(Received, Goal->Swivel, FMath::Min(Goal->Weight, 1.0)));
+			const FQuat Swivel(NewAxis, FMath::Atan2((Bend ^ Wanted) | NewAxis, Bend | Wanted));
 			Swing = Swivel * Swing;
 			Bend = Swivel.RotateVector(Bend);
 		}
@@ -162,6 +216,37 @@ namespace HumanMotion::BodyMechanics
 		Limb.Lower.SetTranslation(NewJoint);
 		Limb.End.SetRotation((LowerTurn * Limb.End.GetRotation()).GetNormalized());
 		Limb.End.SetTranslation(NewEnd);
+	}
+
+	FQuat GetWristRelief(const FVector& Forearm, const FVector& Fingers, double Range)
+	{
+		using namespace HumanMotion::BodyMechanicsSolverPrivate;
+
+		const FQuat Bend = FQuat::FindBetweenVectors(Forearm, Fingers);
+		const double Angle = Bend.GetAngle();
+		if (!(Angle > Range) || Range <= 0.0)
+		{
+			return FQuat::Identity;
+		}
+		const double Kept = GetSoftReach(Angle, Range, Range + FMath::DegreesToRadians(WristSlack));
+		return FQuat(Bend.GetRotationAxis(), Kept - Angle);
+	}
+
+	FQuat TurnToward(const FQuat& From, const FQuat& To, double Share, bool bRestart, FQuat& Turn)
+	{
+		FQuat Whole = (To * From.Inverse()).GetNormalized();
+		if (bRestart || Share <= UE_KINDA_SMALL_NUMBER ? Whole.W < 0.0 : (Whole | Turn) < 0.0)
+		{
+			Whole = Whole * -1.0;
+		}
+		Turn = Whole;
+		// Passada a meia volta, continua a crescer pelo mesmo lado: por isso o ângulo vai até 360 graus, e não até 180.
+		const double Sine = FVector(Whole.X, Whole.Y, Whole.Z).Size();
+		if (Sine < UE_DOUBLE_SMALL_NUMBER)
+		{
+			return From;
+		}
+		return (FQuat(FVector(Whole.X, Whole.Y, Whole.Z) / Sine, 2.0 * FMath::Atan2(Sine, Whole.W) * Share) * From).GetNormalized();
 	}
 
 	double GetSoftReach(double Distance, double SoftStart, double Limit)
@@ -200,6 +285,31 @@ namespace HumanMotion::BodyMechanics
 		return FMath::RadiansToDegrees(FMath::Atan2(Segment | Axes.Forward, Segment | Axes.Up));
 	}
 
+	FVector GetTrunkShare(int32 Segment, int32 NumSpine)
+	{
+		using namespace HumanMotion::BodyMechanicsSolverPrivate;
+
+		if (NumSpine <= 0)
+		{
+			return Segment == 0 ? FVector::OneVector : FVector::ZeroVector;
+		}
+		if (Segment == 0)
+		{
+			return PelvisTrunkShare;
+		}
+		const auto GetWeight = [NumSpine](int32 Vertebra)
+		{
+			const double Height = NumSpine > 1 ? static_cast<double>(Vertebra - 1) / (NumSpine - 1) : 0.5;
+			return FMath::Lerp(LumbarTrunkWeight, ThoracicTrunkWeight, Height);
+		};
+		FVector Sum = FVector::ZeroVector;
+		for (int32 Vertebra = 1; Vertebra <= NumSpine; ++Vertebra)
+		{
+			Sum += GetWeight(Vertebra);
+		}
+		return (FVector::OneVector - PelvisTrunkShare) * GetWeight(Segment) / Sum;
+	}
+
 	double GetStridePhase(const FVector& LeftFoot, const FVector& RightFoot, double LegLength, const FBodyFrame& Axes)
 	{
 		const double Stride = ((LeftFoot - RightFoot) | Axes.Forward) / FMath::Max(LegLength, 1.0);
@@ -221,7 +331,7 @@ namespace HumanMotion::BodyMechanics
 
 	// --- Pés ---
 
-	FFootAdjustment GetFootAdjustment(const FSolePoints& Sole, const FHMFootGround& Ground, double Contact, double Speed, const FHMFootContactSettings& Settings)
+	FFootAdjustment GetFootAdjustment(const FSolePoints& Sole, const FHMFootGround& Ground, double Contact, double Speed, const FHMFootContactSettings& Settings, double Slid)
 	{
 		using namespace HumanMotion::BodyMechanicsSolverPrivate;
 
@@ -235,9 +345,9 @@ namespace HumanMotion::BodyMechanics
 		const double Moving = FMath::SmoothStep(0.0, ClearanceFullSpeed, Speed);
 		// Parado, o pé em um passo de ajuste também recua da quina: subir nela o deixaria no ar quando ele voltasse a apoiar.
 		const double Settled = FMath::Max(Planted, 1.0 - Moving);
-		const auto GetSlideShare = [Settled](double Overlap) { return Overlap > 0.0 ? Settled * (1.0 - FMath::SmoothStep(SlideFull, SlideNone, Overlap)) : 0.0; };
-		const double ToeSlide = GetSlideShare(Ground.ToeOverlap);
-		const double HeelSlide = GetSlideShare(Ground.HeelOverlap);
+		const auto GetSlideShare = [Settled](double Overlap, bool bSliding) { return Overlap > 0.0 && Overlap <= (bSliding ? MaxSlide : MaxSlideStart) ? Settled : 0.0; };
+		const double ToeSlide = GetSlideShare(Ground.ToeOverlap, Slid < -MinSlide);
+		const double HeelSlide = GetSlideShare(Ground.HeelOverlap, Slid > MinSlide);
 		Adjustment.Slide = HeelSlide * Ground.HeelOverlap - ToeSlide * Ground.ToeOverlap;
 
 		// O que o pé resolve andando deixa de exigir altura.
@@ -271,6 +381,51 @@ namespace HumanMotion::BodyMechanics
 			? FMath::Min(Need, static_cast<double>(Settings.MaxLift))
 			: FMath::Max(Need, -static_cast<double>(Settings.MaxReach)) * Planted;
 		return Adjustment;
+	}
+
+	double GetStepOutLift(double Speed, double Contact, const FHMFootContactSettings& Settings)
+	{
+		using namespace HumanMotion::BodyMechanicsSolverPrivate;
+
+		return Settings.StepOutLift * FMath::SmoothStep(StepOutStart, StepOutFull, Speed) * FMath::SmoothStep(PlantStart, PlantFull, Contact);
+	}
+
+	FTransform FFootPlant::Blend(const FTransform& Received) const
+	{
+		if (Alpha <= 0.0)
+		{
+			return Received;
+		}
+		const double Share = FMath::SmoothStep(0.0, 1.0, Alpha);
+		return FTransform((FQuat::Slerp(FQuat::Identity, Turn, Share) * Received.GetRotation()).GetNormalized(), Received.GetLocation() + Offset * Share);
+	}
+
+	FTransform FFootPlant::Update(const FTransform& Received, bool bWanted, double ReleaseTime, double DeltaTime)
+	{
+		using namespace HumanMotion::BodyMechanicsSolverPrivate;
+
+		if (bWanted && !bHeld && (!bWasWanted || Alpha <= 0.0))
+		{
+			// De onde ele aparece, que pode ainda ser o caminho de volta de outra vez.
+			Held = Blend(Received);
+			Alpha = 1.0;
+			bHeld = true;
+		}
+		bWasWanted = bWanted;
+		const bool bFar = FVector::Dist(Received.GetLocation(), Held.GetLocation()) > MaxPlantDistance
+			|| Received.GetRotation().AngularDistance(Held.GetRotation()) > FMath::DegreesToRadians(MaxPlantAngle);
+		bHeld = bHeld && bWanted && !bFar;
+		if (bHeld)
+		{
+			// Solto, o pé leva esta diferença consigo e a desfaz. Preso a um ponto do mundo até o fim, ele ficaria para trás num salto.
+			Offset = Held.GetLocation() - Received.GetLocation();
+			Turn = (Held.GetRotation() * Received.GetRotation().Inverse()).GetShortestArcWith(FQuat::Identity).GetNormalized();
+		}
+		else if (Alpha > 0.0)
+		{
+			Alpha = ReleaseTime > 0.0 ? FMath::Max(0.0, Alpha - DeltaTime / ReleaseTime) : 0.0;
+		}
+		return Blend(Received);
 	}
 
 	double GetYieldedLift(double Lift, double Needed, double Rise, double Contact)

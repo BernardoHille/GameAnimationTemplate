@@ -56,6 +56,8 @@ public:
 	void GetAllStatus(TArray<FHMBodyControlStatus>& OutStatus) const;
 	/** Pedido que controla a região neste instante, ou inválido. Ignora aditivos. */
 	FHMBodyControlHandle GetOwner(EHMBodyRegion Region) const;
+	/** Um pedido novo assim valeria já? Except = um que ele substituiria. */
+	bool IsFree(EHMBodyRegion Region, EHMBodyControlMode Mode, int32 Priority, FHMBodyControlHandle Except = FHMBodyControlHandle()) const;
 	/** Peso total com que a região está sendo substituída, contando regiões que a contêm. 0 = só locomoção. */
 	float GetRegionWeight(EHMBodyRegion Region) const;
 	bool IsEmpty() const { return Entries.IsEmpty(); }

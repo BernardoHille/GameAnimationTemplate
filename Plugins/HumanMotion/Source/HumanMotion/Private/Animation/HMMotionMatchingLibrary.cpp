@@ -154,3 +154,54 @@ FTransformTrajectory UHMMotionMatchingLibrary::BendTrajectory(const FTransformTr
 	}
 	return Out;
 }
+
+FTransformTrajectory UHMMotionMatchingLibrary::StopTrajectory(const FTransformTrajectory& Trajectory, float StopDistance, float StopTime)
+{
+	if (!FMath::IsFinite(StopDistance) || !FMath::IsFinite(StopTime) || StopTime <= UE_KINDA_SMALL_NUMBER || StopDistance < 0.0f)
+	{
+		return Trajectory;
+	}
+	FTransformTrajectory Out = Trajectory;
+	// Como em BendTrajectory, a posição atual é a da primeira amostra positiva.
+	const FTransformTrajectorySample* Current = nullptr;
+	for (int32 Index = 0; Index < Trajectory.Samples.Num(); ++Index)
+	{
+		const FTransformTrajectorySample& Source = Trajectory.Samples[Index];
+		if (!Current || Current->TimeInSeconds <= 0.0f)
+		{
+			Current = &Source;
+			continue;
+		}
+		const float Left = 1.0f - FMath::Min((Source.TimeInSeconds - Current->TimeInSeconds) / StopTime, 1.0f);
+		const double Planned = StopDistance * (1.0 - FMath::Square(static_cast<double>(Left)));
+		const double Predicted = FVector::Dist2D(Source.Position, Current->Position);
+		if (Predicted > Planned)
+		{
+			Out.Samples[Index].Position = FMath::Lerp(Current->Position, Source.Position, Planned / Predicted);
+		}
+	}
+	return Out;
+}
+
+FTransformTrajectory UHMMotionMatchingLibrary::TurnTrajectory(const FTransformTrajectory& Trajectory, float Angle, float Time)
+{
+	if (!FMath::IsFinite(Angle) || !FMath::IsFinite(Time) || FMath::Abs(Angle) < 1.0f)
+	{
+		return Trajectory;
+	}
+	FTransformTrajectory Out = Trajectory;
+	// Como em BendTrajectory, a posição atual é a da primeira amostra positiva.
+	const FTransformTrajectorySample* Current = nullptr;
+	for (int32 Index = 0; Index < Trajectory.Samples.Num(); ++Index)
+	{
+		const FTransformTrajectorySample& Source = Trajectory.Samples[Index];
+		if (!Current || Current->TimeInSeconds <= 0.0f)
+		{
+			Current = &Source;
+			continue;
+		}
+		const float Share = Time > UE_KINDA_SMALL_NUMBER ? FMath::Min((Source.TimeInSeconds - Current->TimeInSeconds) / Time, 1.0f) : 1.0f;
+		Out.Samples[Index].Facing = (FQuat(FVector::UpVector, FMath::DegreesToRadians(Angle * Share)) * Source.Facing).GetNormalized();
+	}
+	return Out;
+}

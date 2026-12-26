@@ -299,6 +299,21 @@ FHMBodyControlHandle FHMBodyControlArbiter::GetOwner(EHMBodyRegion Region) const
 	return Owner ? Owner->Handle : FHMBodyControlHandle();
 }
 
+bool FHMBodyControlArbiter::IsFree(EHMBodyRegion Region, EHMBodyControlMode Mode, int32 Priority, FHMBodyControlHandle Except) const
+{
+	const bool bAdditive = Mode == EHMBodyControlMode::Additive;
+	// Quem hoje espera pode estar esperando justamente o pedido ignorado, e ficaria com a região.
+	const bool bQueueMoves = Except.IsValid();
+	return !Entries.ContainsByPredicate([Region, bAdditive, bQueueMoves, Priority, Except](const FEntry& Other)
+	{
+		// As mesmas regras de Request, FindBlocker e Resolve: no empate vale o mais antigo, e um aditivo só cede a um Exclusive.
+		const bool bExclusive = Other.Request.Mode == EHMBodyControlMode::Exclusive;
+		const bool bStronger = Other.Request.Priority >= Priority;
+		const bool bDisputes = bAdditive ? bExclusive && (bStronger || Other.bWinning) : bStronger && (bExclusive || ((Other.bWinning || bQueueMoves) && Other.Request.Mode != EHMBodyControlMode::Additive));
+		return Other.Handle != Except && !Other.bEnding && bDisputes && HumanMotion::BodyControl::Overlaps(Other.Request.Region, Region);
+	});
+}
+
 float FHMBodyControlArbiter::GetRegionWeight(EHMBodyRegion Region) const
 {
 	// Cada controle cobre a sua fração do que os anteriores deixaram, como na mistura das poses.
@@ -357,6 +372,20 @@ void FHMBodyControlArbiter::BuildSnapshot(const FTransform& ActorFeetTransform, 
 		Control.bUseEffectorRotation = Target.bUseEffectorRotation;
 		Control.EffectorRotation = ((Target.bWorldSpace ? WorldToMesh : ActorToMesh) * Target.EffectorRotation.Quaternion()).GetNormalized();
 		Control.ElbowDirection = ActorToMesh.RotateVector(Target.ElbowDirection).GetSafeNormal();
+		Control.EffectorAlpha = Target.EffectorAlpha;
+		Control.EffectorRotationAlpha = Target.EffectorRotationAlpha;
+		Control.WristRange = Target.WristRange;
+		Control.FingerAxis = Target.FingerAxis;
+		const FVector WorldOffset = Target.bWorldSpace ? Target.EffectorOffset : ActorFeetTransform.TransformVector(Target.EffectorOffset);
+		Control.EffectorOffset = MeshTransform.InverseTransformVector(WorldOffset);
+		Control.bUseShoulderOffset = Target.bUseShoulderOffset;
+		Control.ShoulderOffset = MeshTransform.InverseTransformVector(ActorFeetTransform.TransformVector(Target.ShoulderOffset));
+		Control.TrunkTurn = Target.TrunkTurn;
+		Control.PelvisOffset = MeshTransform.InverseTransformVector(ActorFeetTransform.TransformVector(Target.PelvisOffset));
+		Control.bPlantFeet = Target.bPlantFeet;
+		Control.bUseGaze = Target.bUseGaze;
+		Control.GazeLocation = MeshTransform.InverseTransformPosition(Target.bWorldSpace ? Target.GazeLocation : ActorFeetTransform.TransformPosition(Target.GazeLocation));
+		Control.GazeLimits = Target.GazeLimits;
 
 		for (const FHMBoneRotation& BoneRotation : Target.BoneRotations)
 		{
@@ -531,7 +560,16 @@ void FHMBodyControlArbiter::Advance(FEntry& Entry, double DeltaSeconds)
 
 bool FHMBodyControlArbiter::IsTargetValid(const FHMBodyControlTarget& Target)
 {
-	if (Target.EffectorLocation.ContainsNaN() || Target.EffectorRotation.ContainsNaN() || Target.ElbowDirection.ContainsNaN())
+	for (const FVector& Value : { Target.EffectorLocation, Target.ElbowDirection, Target.EffectorOffset, Target.ShoulderOffset, Target.TrunkTurn, Target.PelvisOffset, Target.GazeLocation, Target.GazeLimits })
+	{
+		if (Value.ContainsNaN())
+		{
+			return false;
+		}
+	}
+	const auto IsFraction = [](float Value) { return Value >= 0.0f && Value <= 1.0f; };
+	if (Target.EffectorRotation.ContainsNaN() || !IsFraction(Target.EffectorAlpha) || !IsFraction(Target.EffectorRotationAlpha)
+		|| !FMath::IsFinite(Target.WristRange) || Target.FingerAxis.ContainsNaN())
 	{
 		return false;
 	}
