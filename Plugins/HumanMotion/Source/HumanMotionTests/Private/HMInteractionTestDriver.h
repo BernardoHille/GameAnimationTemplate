@@ -89,7 +89,9 @@ private:
 		FName Elbow[2];
 		FName Wrist[2];
 		FName Hip[2];
+		FName Knee[2];
 		FName Foot[2];
+		FName Ball[2];
 		FName Pelvis;
 	};
 

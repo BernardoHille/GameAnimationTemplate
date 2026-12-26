@@ -41,6 +41,8 @@ namespace HumanMotion::InteractionChecksPrivate
 	/** Amplitude de um adulto: o punho dobra perto de 75 graus, e a cabeça gira perto de 80 em relação ao peito. graus. */
 	constexpr double MaxWristBend = 75.0;
 	constexpr double MaxHeadTurn = 80.0;
+	/** Quanto a canela de um adulto tomba com o pé inteiro no chão e o peso sobre ele. graus. */
+	constexpr double MaxAnkleBend = 45.0;
 
 	/** Do fim da interação ao corpo livre: o cancelamento do perfil, a recuperação e as transições do controle corporal. s. */
 	constexpr double MaxReturnTime = 1.5;
@@ -450,6 +452,15 @@ namespace HumanMotion::InteractionChecks
 		{
 			return JudgeWorst(MakeQualityCheck(TEXT("Punho dentro da amplitude"), TEXT("WristBend"), FString::Printf(TEXT("até %.0f graus entre o antebraço e os dedos"), MaxWristBend)),
 				Observation, MaxWristBend, TEXT(" graus"), [](const FMetrics& Metrics) { return Metrics.WristBend; });
+		};
+	}
+
+	FCheck AnkleStaysNatural()
+	{
+		return [](const FHMTestObservation& Observation) -> FHMCheckResult
+		{
+			return JudgeWorst(MakeQualityCheck(TEXT("Tornozelo dentro da amplitude"), TEXT("AnkleBend"), FString::Printf(TEXT("canela até %.0f graus sobre o pé"), MaxAnkleBend)),
+				Observation, MaxAnkleBend, TEXT(" graus"), [](const FMetrics& Metrics) { return Metrics.AnkleBend; });
 		};
 	}
 
@@ -1042,7 +1053,7 @@ namespace HumanMotion::InteractionChecks
 			Test.Checks.Add(WristAgrees());
 		}
 		Test.Checks.Append({ FeetStay(), ElbowKeepsItsSide(), HandTurnsContinuously(), HeadTurnsContinuously(), HandMovesContinuously(), BonesKeepLength(), ArmStaysBent(), HasOnlyFiniteValues(),
-			EverythingReturned(), EventsInOrder(), AvoidsObstacles(), WristStaysNatural(), HeadStaysNatural(), ContactPrecision(bMovingTarget ? MovingContactPrecision : StaticContactPrecision) });
+			EverythingReturned(), EventsInOrder(), AvoidsObstacles(), WristStaysNatural(), AnkleStaysNatural(), HeadStaysNatural(), ContactPrecision(bMovingTarget ? MovingContactPrecision : StaticContactPrecision) });
 	}
 
 	void AddInterruptionChecks(FHMTestDefinition& Test, const TArray<FInterruption>& Cases)

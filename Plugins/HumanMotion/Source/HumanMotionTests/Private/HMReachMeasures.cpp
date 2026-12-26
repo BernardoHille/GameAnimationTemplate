@@ -54,6 +54,18 @@ namespace HumanMotion::ReachMeasuresPrivate
 		return Normal.GetSafeNormal();
 	}
 
+	/**
+	 * Graus que a canela tomba sobre o pé. Do tornozelo à bola a linha já desce com o pé inteiro no chão: Planted, em que ele está assim, diz
+	 * quanto.
+	 */
+	double GetAnkleBend(const FHMReachSample& Sample, const FHMReachSample& Planted, const int32 Side)
+	{
+		const FVector Flat = Planted.Balls[Side] - Planted.Feet[Side];
+		const FVector Foot = (Sample.Balls[Side] - Sample.Feet[Side]).GetSafeNormal();
+		const FVector Shin = (Sample.Knees[Side] - Sample.Feet[Side]).GetSafeNormal();
+		return 90.0 + FMath::RadiansToDegrees(FMath::Atan2(-Flat.Z, Flat.Size2D()) - FMath::Acos(FMath::Clamp(Foot | Shin, -1.0, 1.0)));
+	}
+
 	void Raise(TOptional<double>& Value, const double Candidate)
 	{
 		// Um valor que não é número fica: FMath::Max o esqueceria no quadro seguinte, e a verificação aprovaria.
@@ -243,7 +255,8 @@ namespace HumanMotion::ReachMeasures
 			&& !Sample.ContactPoint.ContainsNaN() && !Sample.Goal.ContainsNaN() && !Sample.Pelvis.ContainsNaN() && !Sample.ActorLocation.ContainsNaN() && !Sample.TrunkTurn.ContainsNaN();
 		for (int32 Side = 0; Side < 2; ++Side)
 		{
-			bFinite &= !Sample.Shoulders[Side].ContainsNaN() && !Sample.Elbows[Side].ContainsNaN() && !Sample.Wrists[Side].ContainsNaN() && !Sample.Feet[Side].ContainsNaN();
+			bFinite &= !Sample.Shoulders[Side].ContainsNaN() && !Sample.Elbows[Side].ContainsNaN() && !Sample.Wrists[Side].ContainsNaN() && !Sample.Feet[Side].ContainsNaN()
+				&& !Sample.Balls[Side].ContainsNaN() && !Sample.Knees[Side].ContainsNaN();
 		}
 		return bFinite;
 	}
@@ -345,8 +358,13 @@ namespace HumanMotion::ReachMeasures
 				{
 					Planted = &Sample;
 				}
-				Raise(Out.FootDrift, FMath::Max(FVector::Dist2D(Sample.Feet[0], Planted->Feet[0]), FVector::Dist2D(Sample.Feet[1], Planted->Feet[1])));
-				Raise(Out.FootLift, FMath::Max(FMath::Abs(Sample.Feet[0].Z - Planted->Feet[0].Z), FMath::Abs(Sample.Feet[1].Z - Planted->Feet[1].Z)));
+				for (int32 Foot = 0; Foot < 2; ++Foot)
+				{
+					Raise(Out.FootDrift, FVector::Dist2D(Sample.Balls[Foot], Planted->Balls[Foot]));
+					Raise(Out.FootLift, FMath::Abs(Sample.Balls[Foot].Z - Planted->Balls[Foot].Z));
+					Raise(Out.HeelRise, Sample.Feet[Foot].Z - Planted->Feet[Foot].Z);
+					Raise(Out.AnkleBend, GetAnkleBend(Sample, *Planted, Foot));
+				}
 				Raise(Out.PelvisTravel, FVector::Dist(Sample.Pelvis, Planted->Pelvis));
 				Raise(Out.MaxTrunkTurn, Sample.TrunkTurn.Size());
 			}

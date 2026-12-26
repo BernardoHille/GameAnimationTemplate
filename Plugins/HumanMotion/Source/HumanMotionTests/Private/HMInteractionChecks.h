@@ -61,6 +61,7 @@ namespace HumanMotion::InteractionChecks
 	FCheck AvoidsObstacles();
 	/** Qualidade: as articulações na pose final, contra a amplitude de um adulto. */
 	FCheck WristStaysNatural();
+	FCheck AnkleStaysNatural();
 	FCheck HeadStaysNatural();
 	FCheck HasOnlyFiniteValues();
 

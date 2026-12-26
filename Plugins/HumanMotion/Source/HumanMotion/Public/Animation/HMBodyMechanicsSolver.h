@@ -120,6 +120,14 @@ namespace HumanMotion::BodyMechanics
 	 */
 	HUMANMOTION_API FQuat TurnToward(const FQuat& From, const FQuat& To, double Share, bool bRestart, FQuat& Turn);
 
+	/**
+	 * Quanto o calcanhar sobe para a canela não tombar sobre o pé além de Range. Agachada além disso, uma pessoa não dobra mais o tornozelo:
+	 * gira o pé sobre a bola, e a ponta fica onde está. Zero enquanto o tornozelo dá conta. Radianos.
+	 *
+	 * @param Sole	Frente, direita e topo da sola com o pé inteiro no chão, que deixaria o tornozelo em Ankle.
+	 */
+	HUMANMOTION_API double GetHeelRise(const FLimbPose& Leg, const FVector& Hip, const FVector& Ankle, const FVector& Ball, const FBodyFrame& Sole, double Range);
+
 	/** Distância efetiva para um alvo a Distance: igual até SoftStart, e daí em diante tende a Limit sem tranco. */
 	HUMANMOTION_API double GetSoftReach(double Distance, double SoftStart, double Limit);
 
@@ -199,6 +207,8 @@ namespace HumanMotion::BodyMechanics
 		FTransform Update(const FTransform& Received, bool bWanted, double ReleaseTime, double DeltaTime);
 
 		bool IsActive() const { return Alpha > 0.0; }
+		/** 1 = preso, 0 = na pose recebida. */
+		double GetWeight() const { return FMath::SmoothStep(0.0, 1.0, Alpha); }
 
 	private:
 		FTransform Blend(const FTransform& Received) const;
@@ -207,7 +217,7 @@ namespace HumanMotion::BodyMechanics
 		/** Do pé recebido ao preso, no último quadro em que ele esteve preso. */
 		FVector Offset = FVector::ZeroVector;
 		FQuat Turn = FQuat::Identity;
-		/** 1 = preso, 0 = na pose recebida. */
+		/** 1 = preso. Desce em linha reta; quem suaviza é GetWeight. */
 		double Alpha = 0.0;
 		bool bHeld = false;
 		bool bWasWanted = false;

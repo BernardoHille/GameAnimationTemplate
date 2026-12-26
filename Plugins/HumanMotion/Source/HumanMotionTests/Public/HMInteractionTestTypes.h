@@ -239,7 +239,11 @@ struct FHMReachSample
 	FVector Shoulders[2] = { FVector::ZeroVector, FVector::ZeroVector };
 	FVector Elbows[2] = { FVector::ZeroVector, FVector::ZeroVector };
 	FVector Wrists[2] = { FVector::ZeroVector, FVector::ZeroVector };
+	FVector Knees[2] = { FVector::ZeroVector, FVector::ZeroVector };
+	/** Tornozelos. */
 	FVector Feet[2] = { FVector::ZeroVector, FVector::ZeroVector };
+	/** A bola do pé, que fica no chão mesmo quando o calcanhar sobe. */
+	FVector Balls[2] = { FVector::ZeroVector, FVector::ZeroVector };
 	FVector Pelvis = FVector::ZeroVector;
 	/** Quanto do braço que age, do ombro às pontas dos dedos, está dentro da colisão do cenário. cm. */
 	double ArmInside = 0.0;

@@ -129,6 +129,7 @@ namespace HumanMotion::InteractionDriverPrivate
 		Csv.Reserve(320 * (Samples.Num() + 1));
 		Csv += TEXT("time_s,dt_s,valid,interaction,state,outcome,hand,touching,error_cm,angle_deg,contact_x,contact_y,contact_z,goal_x,goal_y,goal_z,")
 			TEXT("shoulder_x,shoulder_y,shoulder_z,elbow_x,elbow_y,elbow_z,wrist_x,wrist_y,wrist_z,foot_l_x,foot_l_y,foot_l_z,foot_r_x,foot_r_y,foot_r_z,")
+			TEXT("ball_l_x,ball_l_y,ball_l_z,ball_r_x,ball_r_y,ball_r_z,knee_l_x,knee_l_y,knee_l_z,knee_r_x,knee_r_y,knee_r_z,")
 			TEXT("pelvis_x,pelvis_y,pelvis_z,actor_x,actor_y,actor_z,actor_yaw_deg,speed_cms,trunk_x_deg,trunk_y_deg,trunk_z_deg,arm_inside_cm,wrist_bend_deg,")
 			TEXT("moving_to,controls,selected\n");
 		for (const FHMReachSample& Sample : Samples)
@@ -157,6 +158,10 @@ namespace HumanMotion::InteractionDriverPrivate
 			}
 			AppendVector(Csv, Sample.Feet[0]);
 			AppendVector(Csv, Sample.Feet[1]);
+			AppendVector(Csv, Sample.Balls[0]);
+			AppendVector(Csv, Sample.Balls[1]);
+			AppendVector(Csv, Sample.Knees[0]);
+			AppendVector(Csv, Sample.Knees[1]);
 			AppendVector(Csv, Sample.Pelvis);
 			AppendVector(Csv, Sample.ActorLocation);
 			Csv += FString::Printf(TEXT(",%.2f,%.1f"), Sample.ActorYaw, Sample.Speed);
@@ -223,6 +228,8 @@ namespace HumanMotion::InteractionDriverPrivate
 		Measured->SetField(TEXT("wristError"), ToJson(Metrics.WristError));
 		Measured->SetField(TEXT("extension"), ToJson(Metrics.MaxExtension));
 		Measured->SetField(TEXT("footDrift"), ToJson(Metrics.FootDrift));
+		Measured->SetField(TEXT("heelRise"), ToJson(Metrics.HeelRise));
+		Measured->SetField(TEXT("ankleBend"), ToJson(Metrics.AnkleBend));
 		Measured->SetField(TEXT("pelvisTravel"), ToJson(Metrics.PelvisTravel));
 		Measured->SetField(TEXT("trunkTurn"), ToJson(Metrics.MaxTrunkTurn));
 		Measured->SetField(TEXT("footLift"), ToJson(Metrics.FootLift));
@@ -305,14 +312,17 @@ bool UHMInteractionTestDriver::Attach(APawn& Pawn, const UHMSkeletonProfile& Ske
 	Bones.Pelvis = Skeleton.PelvisBone;
 	const FName Hands[2] = { Reach->LeftHand.HandBone, Reach->RightHand.HandBone };
 	const FName Feet[2] = { Skeleton.LeftLeg.FootBone, Skeleton.RightLeg.FootBone };
+	const FName Balls[2] = { Skeleton.LeftLeg.BallBone, Skeleton.RightLeg.BallBone };
 	for (int32 Side = 0; Side < 2; ++Side)
 	{
 		Bones.Wrist[Side] = Hands[Side];
 		Bones.Elbow[Side] = Mesh->GetParentBone(Hands[Side]);
 		Bones.Shoulder[Side] = Mesh->GetParentBone(Bones.Elbow[Side]);
 		Bones.Foot[Side] = Feet[Side];
-		Bones.Hip[Side] = Mesh->GetParentBone(Mesh->GetParentBone(Feet[Side]));
-		if (Bones.Shoulder[Side].IsNone() || Bones.Hip[Side].IsNone())
+		Bones.Ball[Side] = Balls[Side];
+		Bones.Knee[Side] = Mesh->GetParentBone(Feet[Side]);
+		Bones.Hip[Side] = Mesh->GetParentBone(Bones.Knee[Side]);
+		if (Bones.Shoulder[Side].IsNone() || Bones.Hip[Side].IsNone() || Mesh->GetBoneIndex(Bones.Ball[Side]) == INDEX_NONE)
 		{
 			return false;
 		}
@@ -767,6 +777,8 @@ void UHMInteractionTestDriver::RecordSample(const FHMFrameSample& Sampled)
 		Sample.Elbows[Side] = Mesh->GetBoneLocation(Bones.Elbow[Side]);
 		Sample.Wrists[Side] = Mesh->GetBoneLocation(Bones.Wrist[Side]);
 		Sample.Feet[Side] = Mesh->GetBoneLocation(Bones.Foot[Side]);
+		Sample.Balls[Side] = Mesh->GetBoneLocation(Bones.Ball[Side]);
+		Sample.Knees[Side] = Mesh->GetBoneLocation(Bones.Knee[Side]);
 	}
 	Sample.Pelvis = Mesh->GetBoneLocation(Bones.Pelvis);
 	const FName ChestBone = Mesh->GetParentBone(Mesh->GetParentBone(Bones.Shoulder[0]));

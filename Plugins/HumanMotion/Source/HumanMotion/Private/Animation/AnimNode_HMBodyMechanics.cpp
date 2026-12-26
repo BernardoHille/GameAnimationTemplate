@@ -76,6 +76,8 @@ namespace HumanMotion::BodyMechanicsNodePrivate
 	constexpr double PlantWalkSpeed = 10.0;
 	constexpr double PlantReleaseTime = 0.45;
 	constexpr double PlantStepTime = 0.15;
+	/** Até onde a canela tomba com o pé inteiro no chão, em quem agacha. graus. */
+	constexpr double AnkleRange = 38.0;
 	constexpr double ClavicleHelpStart = 0.85;
 	constexpr double ClavicleHelpFull = 1.15;
 
@@ -179,7 +181,10 @@ struct FAnimNode_HMBodyMechanics::FEvaluation
 		HumanMotion::BodyMechanics::FLimbPose Entry;
 		/** Onde o pé deve ficar, antes de se acomodar ao piso: o da pose recebida, ou onde um controle o prendeu. */
 		FTransform Foot;
-		bool bPlanted = false;
+		/** A ponta do pé na pose recebida. */
+		FTransform Toes;
+		/** Quanto um controle prende o pé: 0 = nada. */
+		double Planted = 0.0;
 		HumanMotion::BodyMechanics::FSolePoints SolePoints;
 		double Length = 0.0;
 		double Contact = 0.0;
@@ -585,6 +590,7 @@ bool FAnimNode_HMBodyMechanics::SolvePose(FComponentSpacePoseContext& Output, do
 		if (Leg.Sole->bValid)
 		{
 			const FTransform& Ball = Evaluation.Chain[Leg.Slots->Extra];
+			Leg.Toes = Ball;
 			Leg.SolePoints.Heel = Leg.Entry.End.TransformPosition(Leg.Sole->HeelInFoot);
 			Leg.SolePoints.Ball = Ball.TransformPosition(Leg.Sole->BallInBall);
 			Leg.SolePoints.Toe = Ball.TransformPosition(Leg.Sole->ToeInBall);
@@ -854,7 +860,7 @@ void FAnimNode_HMBodyMechanics::PlantFeet(FEvaluation& Evaluation)
 		{
 			continue;
 		}
-		Leg.bPlanted = true;
+		Leg.Planted = Plant.GetWeight();
 		Leg.Foot.SetRotation((ToWorld.GetRotation().Inverse() * Planted.GetRotation()).GetNormalized());
 		Leg.Foot.SetLocation(ToWorld.InverseTransformPosition(Planted.GetLocation()));
 		// A sola vai junto: é ela que se compara com o piso.
@@ -927,7 +933,7 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 		FFootGoal& Goal = Goals[Side];
 		Goal.Location = Leg.Foot.GetLocation();
 		Goal.Rotation = Leg.Foot.GetRotation();
-		Goal.bMoved = Leg.bPlanted;
+		Goal.bMoved = Leg.Planted > 0.0;
 		const double Tilt = Leg.Tilt->Value * FootWeight;
 		if (Leg.Sole->bValid && Tilt > AngleTolerance)
 		{
@@ -988,7 +994,7 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 		Softness = FMath::Max(Softness, LegSoftness);
 	}
 	const double Hold = FMath::Min(Needs[0] + SoftPositive(Needs[1] - Needs[0], Softness), MaxHoldDrop);
-	if ((Chain.IsTouched(Rig.Pelvis) || Evaluation.Legs[0].bPlanted || Evaluation.Legs[1].bPlanted) && Hold > LocationTolerance)
+	if ((Chain.IsTouched(Rig.Pelvis) || Evaluation.Legs[0].Planted > 0.0 || Evaluation.Legs[1].Planted > 0.0) && Hold > LocationTolerance)
 	{
 		Chain.Move(Rig.Pelvis, Up * -Hold);
 		Evaluation.PelvisOffset.Z -= Hold;
@@ -997,17 +1003,47 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 	for (int32 Side = 0; Side < 2; ++Side)
 	{
 		const FEvaluation::FLeg& Leg = Evaluation.Legs[Side];
-		const FFootGoal& Goal = Goals[Side];
+		FFootGoal& Goal = Goals[Side];
 		if (!Goal.bMoved && !Chain.IsTouched(Leg.Slots->Upper))
 		{
 			continue;
 		}
+		const FVector Hip = Chain[Leg.Slots->Upper].GetLocation();
+		FTransform Toes;
+		double HeelRise = 0.0;
+		if (Leg.Planted > 0.0 && Leg.Sole->bValid)
+		{
+			const FQuat Moved = Goal.Rotation * Leg.Entry.End.GetRotation().Inverse();
+			Toes.SetRotation((Moved * Leg.Toes.GetRotation()).GetNormalized());
+			Toes.SetLocation(Goal.Location + Moved.RotateVector(Leg.Toes.GetLocation() - Leg.Entry.End.GetLocation()));
+
+			// A sola já está onde o controle prendeu o pé: falta só o que o piso o inclinou.
+			FBodyFrame Sole;
+			Sole.Forward = (Goal.Rotation * Leg.Foot.GetRotation().Inverse()).RotateVector(Leg.SolePoints.Toe - Leg.SolePoints.Heel).GetSafeNormal(UE_SMALL_NUMBER, Evaluation.Axes.Forward);
+			Sole.Right = (Up ^ Sole.Forward).GetSafeNormal(UE_SMALL_NUMBER, Evaluation.Axes.Right);
+			Sole.Up = Sole.Forward ^ Sole.Right;
+			HeelRise = Leg.Planted * FootWeight * GetHeelRise(Leg.Entry, Hip, Goal.Location, Toes.GetLocation(), Sole, FMath::DegreesToRadians(AnkleRange));
+			if (HeelRise > FMath::DegreesToRadians(AngleTolerance))
+			{
+				const FQuat HeelUp(Sole.Right, HeelRise);
+				Goal.Location = Toes.GetLocation() + HeelUp.RotateVector(Goal.Location - Toes.GetLocation());
+				Goal.Rotation = (HeelUp * Goal.Rotation).GetNormalized();
+			}
+			else
+			{
+				HeelRise = 0.0;
+			}
+		}
 		// A perna parte da pose recebida, não da que a pelve arrastou: o joelho não deve herdar o giro do quadril.
 		FLimbPose Limb = Leg.Entry;
-		SolveLimb(Limb, Chain[Leg.Slots->Upper].GetLocation(), Goal.Location, Evaluation.Axes.Forward);
+		SolveLimb(Limb, Hip, Goal.Location, Evaluation.Axes.Forward);
 		Chain.Set(Leg.Slots->Upper, Limb.Upper.GetRotation(), Limb.Upper.GetLocation());
 		Chain.Set(Leg.Slots->Lower, Limb.Lower.GetRotation(), Limb.Lower.GetLocation());
 		Chain.Set(Leg.Slots->End, Goal.Rotation, Limb.End.GetLocation());
+		if (HeelRise > 0.0)
+		{
+			Chain.Set(Leg.Slots->Extra, Toes.GetRotation(), Toes.GetLocation());
+		}
 
 		// Só o que a perna alcançou, para a telemetria não relatar um pé no chão que ficou no ar.
 		const double Achieved = Goal.Lift + Limb.End.GetLocation().Z - Goal.Location.Z;
@@ -1085,7 +1121,7 @@ void FAnimNode_HMBodyMechanics::SamplePose(const FEvaluation& Evaluation)
 		const FEvaluation::FLeg& Source = Evaluation.Legs[Side];
 		FVector Knee = GetLocation(Leg.Lower);
 		FVector Ankle = GetLocation(Leg.End);
-		if (Source.bPlanted)
+		if (Source.Planted > 0.0)
 		{
 			// O joelho acompanha o pé preso. Com o da pose recebida, a canela mudaria de comprimento para quem mede o corpo por aqui.
 			HumanMotion::BodyMechanics::FLimbPose Limb = Source.Entry;

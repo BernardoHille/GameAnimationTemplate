@@ -39,6 +39,11 @@ namespace HumanMotion::BodyMechanicsSolverPrivate
 	/** Quanto a pose recebida pode se afastar de um pé preso antes de ele ir com ela. cm e graus. */
 	constexpr double MaxPlantDistance = 14.0;
 	constexpr double MaxPlantAngle = 40.0;
+	/** Curva em que o calcanhar começa a subir, para cada lado do limite do tornozelo, e até onde ele sobe. graus. */
+	constexpr double HeelSoftness = 8.0;
+	constexpr double MaxHeelRise = 60.0;
+	/** 60 graus em 2^14 partes: o tornozelo não se move um centésimo de milímetro por causa do arredondamento. */
+	constexpr int32 HeelPasses = 14;
 
 	/**
 	 * Repartição de um giro do tronco, por eixo: X = lateral, Y = flexão, Z = em torno da vertical. Quem se inclina para a mesa dobra o
@@ -232,6 +237,33 @@ namespace HumanMotion::BodyMechanics
 		return FQuat(Bend.GetRotationAxis(), Kept - Angle);
 	}
 
+	double GetHeelRise(const FLimbPose& Leg, const FVector& Hip, const FVector& Ankle, const FVector& Ball, const FBodyFrame& Sole, double Range)
+	{
+		using namespace HumanMotion::BodyMechanicsSolverPrivate;
+
+		// O que ainda falta subir, com o calcanhar já em Rise: a perna dobra mais um pouco quando o tornozelo se aproxima do quadril.
+		const auto GetMissing = [&](double Rise)
+		{
+			FLimbPose Bent = Leg;
+			SolveLimb(Bent, Hip, Ball + FQuat(Sole.Right, Rise).RotateVector(Ankle - Ball), Sole.Forward);
+			const FVector Shin = Bent.Lower.GetLocation() - Bent.End.GetLocation();
+			return SoftPositive(FMath::Atan2(Shin | Sole.Forward, Shin | Sole.Up) - Range, FMath::DegreesToRadians(HeelSoftness)) - Rise;
+		};
+		if (GetMissing(0.0) <= 0.0)
+		{
+			return 0.0;
+		}
+		// Bisseção: com o quadril muito baixo, repetir a conta a partir do resultado anterior oscila em vez de chegar.
+		double Low = 0.0;
+		double High = FMath::DegreesToRadians(MaxHeelRise);
+		for (int32 Pass = 0; Pass < HeelPasses; ++Pass)
+		{
+			const double Middle = 0.5 * (Low + High);
+			(GetMissing(Middle) > 0.0 ? Low : High) = Middle;
+		}
+		return 0.5 * (Low + High);
+	}
+
 	FQuat TurnToward(const FQuat& From, const FQuat& To, double Share, bool bRestart, FQuat& Turn)
 	{
 		FQuat Whole = (To * From.Inverse()).GetNormalized();
@@ -396,7 +428,7 @@ namespace HumanMotion::BodyMechanics
 		{
 			return Received;
 		}
-		const double Share = FMath::SmoothStep(0.0, 1.0, Alpha);
+		const double Share = GetWeight();
 		return FTransform((FQuat::Slerp(FQuat::Identity, Turn, Share) * Received.GetRotation()).GetNormalized(), Received.GetLocation() + Offset * Share);
 	}
 

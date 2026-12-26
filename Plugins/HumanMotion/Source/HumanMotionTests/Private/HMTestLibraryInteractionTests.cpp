@@ -737,6 +737,8 @@ namespace HumanMotion::InteractionLibraryTestsPrivate
 			{
 				const double Outward = Side == 0 ? -1.0 : 1.0;
 				Sample.Feet[Side] = ToWorld(FVector(0.0, 10.0 * Outward, 8.0));
+				Sample.Balls[Side] = ToWorld(FVector(13.0, 10.0 * Outward, 3.0));
+				Sample.Knees[Side] = ToWorld(FVector(4.0, 10.0 * Outward, 50.0));
 				const FVector Shoulder = ToWorld(Standing.Shoulders[Side]);
 				const FVector Hanging = FRotator(0.0, Yaw, 0.0).RotateVector(FVector(5.0, 3.0 * Outward, -45.0));
 				FVector Lean = FVector::ZeroVector;
@@ -1105,8 +1107,11 @@ bool FHMCoreInteractionContactFaultsTest::RunTest(const FString& Parameters)
 		{ TEXT("Cabeça gira sem estalo") });
 	ExpectFailures(*this, TEXT("Mão que troca de lado"), 87, OnTheWay([](FHMReachSample& Sample, const int32 Index) { Sample.HandsInChest[1] = FQuat(FVector::ForwardVector, FMath::DegreesToRadians(Index < 15 ? 0.0 : 90.0)); }),
 		{ TEXT("Mão gira sem estalo") });
-	ExpectFailures(*this, TEXT("Pé que arrasta 1,5 cm"), 87, OnTheWay([](FHMReachSample& Sample, const int32 Index) { Sample.Feet[0].X += FMath::Min(1.5, 0.1 * Index); }),
+	ExpectFailures(*this, TEXT("Pé que arrasta 1,5 cm"), 87, OnTheWay([](FHMReachSample& Sample, const int32 Index) { Sample.Balls[0].X += FMath::Min(1.5, 0.1 * Index); }),
 		{ TEXT("Pés no lugar durante o alcance") });
+	// A canela quase deitada sobre o pé inteiro no chão. Com o calcanhar erguido, o mesmo joelho é o de quem agacha.
+	ExpectFailures(*this, TEXT("Tornozelo dobrado a 70 graus"), 87, InContact([](FHMReachSample& Sample, int32) { Sample.Knees[0] = Sample.Feet[0] + (Sample.Balls[0] - Sample.Feet[0]).GetSafeNormal2D() * 40.0 + FVector(0.0, 0.0, 14.5); }),
+		{ TEXT("Tornozelo dentro da amplitude") });
 	// O cotovelo passa para o outro lado da linha ombro-punho, sem mudar o comprimento de nada.
 	ExpectFailures(*this, TEXT("Cotovelo invertido"), 87, OnTheWay([](FHMReachSample& Sample, const int32 Index)
 	{

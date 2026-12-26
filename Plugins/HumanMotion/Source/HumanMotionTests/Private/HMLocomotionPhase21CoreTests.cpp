@@ -358,6 +358,57 @@ bool FHMCoreWristReliefTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreHeelRiseTest, "HumanMotion.Core.BodyMechanics.HeelRise", HumanMotion::Phase21CoreTestsPrivate::TestFlags)
+bool FHMCoreHeelRiseTest::RunTest(const FString& Parameters)
+{
+	using namespace HumanMotion::BodyMechanics;
+
+	// Em pé, com o quadril um pouco à frente do tornozelo, e daí para baixo até a perna estar quase toda dobrada.
+	FLimbPose Leg;
+	Leg.Upper.SetLocation(FVector(3.0, 0.0, 90.0));
+	Leg.Lower.SetLocation(FVector(6.0, 0.0, 49.0));
+	Leg.End.SetLocation(FVector(0.0, 0.0, 8.0));
+	const FVector Ankle = Leg.End.GetLocation();
+	const FVector Ball(14.0, 0.0, 3.0);
+	const FBodyFrame Sole = FBodyFrame::Make(FVector::ForwardVector);
+	const double Range = FMath::DegreesToRadians(38.0);
+
+	double Previous = 0.0;
+	double LargestStep = 0.0;
+	double Bend = 0.0;
+	double Unaided = 0.0;
+	double Length = 0.0;
+	double Slip = 0.0;
+	for (double Height = 90.0; Height >= 32.0; Height -= 0.5)
+	{
+		const FVector Hip(3.0, 0.0, Height);
+		const double Rise = GetHeelRise(Leg, Hip, Ankle, Ball, Sole, Range);
+		if (Height >= 82.5)
+		{
+			TestEqual(FString::Printf(TEXT("Com o quadril a %.1f cm o pé fica inteiro no chão"), Height), Rise, 0.0);
+		}
+		const auto GetBend = [&](double Heel)
+		{
+			FLimbPose Bent = Leg;
+			const FVector Risen = Ball + FQuat(Sole.Right, Heel).RotateVector(Ankle - Ball);
+			SolveLimb(Bent, Hip, Risen, Sole.Forward);
+			Length = FMath::Max(Length, FMath::Abs(Bent.GetLength() - Leg.GetLength()));
+			Slip = FMath::Max(Slip, FMath::Abs(FVector::Dist(Risen, Ball) - FVector::Dist(Ankle, Ball)));
+			const FVector Shin = Bent.Lower.GetLocation() - Bent.End.GetLocation();
+			return FMath::RadiansToDegrees(FMath::Atan2(Shin.X, Shin.Z) - Heel);
+		};
+		Unaided = FMath::Max(Unaided, GetBend(0.0));
+		Bend = FMath::Max(Bend, GetBend(Rise));
+		LargestStep = FMath::Max(LargestStep, FMath::RadiansToDegrees(Rise - Previous));
+		TestTrue(TEXT("Mais baixo, o calcanhar nunca desce"), Rise >= Previous - 1.0e-6);
+		Previous = Rise;
+	}
+	TestTrue(FString::Printf(TEXT("Sem o calcanhar a canela tombaria %.0f graus; com ele, %.1f"), Unaided, Bend), Unaided > 60.0 && Bend < 38.1);
+	TestTrue(FString::Printf(TEXT("Contínuo: até %.2f graus por meio centímetro de quadril"), LargestStep), LargestStep < 2.5);
+	TestTrue(TEXT("A perna não estica e o pé gira sobre a bola"), Length < 0.01 && Slip < 1.0e-6);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreFootPlantTest, "HumanMotion.Core.BodyMechanics.FootPlant", HumanMotion::Phase21CoreTestsPrivate::TestFlags)
 bool FHMCoreFootPlantTest::RunTest(const FString& Parameters)
 {

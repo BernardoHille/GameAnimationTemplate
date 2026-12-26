@@ -65,7 +65,12 @@ namespace HumanMotion::ReachMeasures
 		TOptional<double> MaxExtension;
 
 		// Com os pés no lugar, da preparação ao fim.
+		/** Da bola do pé, que é o apoio: agachada, a pessoa sobe o calcanhar, e o tornozelo anda sem o pé sair do lugar. cm. */
 		TOptional<double> FootDrift;
+		/** Quanto o tornozelo subiu com a bola no chão. cm. */
+		TOptional<double> HeelRise;
+		/** Quanto a canela tomba sobre o pé, contado de quando ela está em ângulo reto com a sola. graus. */
+		TOptional<double> AnkleBend;
 		TOptional<double> PelvisTravel;
 		TOptional<double> MaxTrunkTurn;
 		/** Subida ou descida do pé que o deslocamento no plano não mostra. cm. */
