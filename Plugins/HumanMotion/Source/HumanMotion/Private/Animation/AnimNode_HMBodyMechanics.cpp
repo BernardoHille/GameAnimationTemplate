@@ -72,6 +72,8 @@ namespace HumanMotion::BodyMechanicsNodePrivate
 	constexpr double MaxClavicleHelp = 12.0;
 	/** Mais depressa que isto não é o pé andando: é um teleporte. cm/s. */
 	constexpr double MaxFootSpeed = 1500.0;
+	/** Mais depressa que um pé em balanço numa caminhada, que passa de 400 cm/s: o recuo diante de uma parede não fica para trás dele. */
+	constexpr double MaxWallRate = 700.0;
 	/** Volta de um pé preso à pose recebida: parado, devagar; com o corpo já saindo, dentro do primeiro passo. cm/s e s. */
 	constexpr double PlantWalkSpeed = 10.0;
 	constexpr double PlantReleaseTime = 0.45;
@@ -117,6 +119,7 @@ namespace HumanMotion::BodyMechanicsNodePrivate
 		Ground.bValid = Ground.bValid && FMath::IsFinite(Ground.HeelHeight) && FMath::IsFinite(Ground.BallHeight)
 			&& FMath::IsFinite(Ground.ToeHeight) && FMath::IsFinite(Ground.AheadHeight)
 			&& FMath::IsFinite(Ground.EdgeHeight) && FMath::IsFinite(Ground.ToeOverlap) && FMath::IsFinite(Ground.HeelOverlap);
+		Ground.WallOverlap = FMath::IsFinite(Ground.WallOverlap) ? Ground.WallOverlap : 0.0f;
 	}
 
 	bool IsUsable(const FHMResolvedBodyControl& Control)
@@ -175,6 +178,7 @@ struct FAnimNode_HMBodyMechanics::FEvaluation
 		HumanMotion::Locomotion::FCriticalSpring* Lift = nullptr;
 		HumanMotion::Locomotion::FCriticalSpring* Tilt = nullptr;
 		HumanMotion::Locomotion::FCriticalSpring* Slide = nullptr;
+		double* Wall = nullptr;
 		FFootHeight* Height = nullptr;
 		FFootTrack* Track = nullptr;
 		/** Como a animação e a trava dos pés a deixaram. É para onde o pé volta depois que a pelve se mexe. */
@@ -579,6 +583,7 @@ bool FAnimNode_HMBodyMechanics::SolvePose(FComponentSpacePoseContext& Output, do
 		Leg.Lift = bLeft ? &Dynamics.LeftLift : &Dynamics.RightLift;
 		Leg.Tilt = bLeft ? &Dynamics.LeftTilt : &Dynamics.RightTilt;
 		Leg.Slide = bLeft ? &Dynamics.LeftSlide : &Dynamics.RightSlide;
+		Leg.Wall = bLeft ? &Dynamics.LeftWall : &Dynamics.RightWall;
 		Leg.Height = bLeft ? &Dynamics.LeftHeight : &Dynamics.RightHeight;
 		Leg.Track = bLeft ? &Dynamics.LeftTrack : &Dynamics.RightTrack;
 		Leg.Contact = bLeft ? LastOutput.LeftContact : LastOutput.RightContact;
@@ -929,6 +934,8 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 		StepFoot(*Leg.Lift, Adjustment.Lift, Feet, Evaluation.DeltaTime);
 		StepFoot(*Leg.Tilt, Adjustment.Tilt, Feet, Evaluation.DeltaTime);
 		Step(*Leg.Slide, Adjustment.Slide, Feet.RaiseFrequency, Evaluation.DeltaTime);
+		// O recuo já cresce aos poucos, com o próprio passo. O limite só amortece uma parede que aparece ou some de um quadro para o outro.
+		*Leg.Wall = FMath::FInterpConstantTo(*Leg.Wall, Adjustment.Wall, Evaluation.DeltaTime, MaxWallRate);
 
 		FFootGoal& Goal = Goals[Side];
 		Goal.Location = Leg.Foot.GetLocation();
@@ -945,7 +952,7 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 			Goal.Tilt = Tilt;
 			Goal.bMoved = true;
 		}
-		const double Slide = Leg.Slide->Value * FootWeight;
+		const double Slide = FFootAdjustment::GetTotalSlide(Leg.Slide->Value, *Leg.Wall) * FootWeight;
 		if (Leg.Sole->bValid && FMath::Abs(Slide) > LocationTolerance)
 		{
 			Goal.Slide = Slide;

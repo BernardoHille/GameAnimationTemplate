@@ -151,6 +151,8 @@ struct HUMANMOTION_API FHMFootGround
 	float ToeOverlap = 0.0f;
 	/** Quanto o calcanhar fica sobre um degrau mais alto que o da bola do pé. cm, na horizontal. */
 	float HeelOverlap = 0.0f;
+	/** Quanto a ponta entraria numa parede à frente do corpo. cm, na horizontal. Vale mesmo com bValid falso: o piso junto dela é liso. */
+	float WallOverlap = 0.0f;
 };
 
 /** Leve o corpo do personagem a este estado: tudo o que o nó de pose precisa, por valor. Montado na game thread. */

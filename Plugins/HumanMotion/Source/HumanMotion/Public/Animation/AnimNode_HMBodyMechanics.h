@@ -140,6 +140,9 @@ private:
 		HumanMotion::Locomotion::FCriticalSpring RightTilt;
 		HumanMotion::Locomotion::FCriticalSpring LeftSlide;
 		HumanMotion::Locomotion::FCriticalSpring RightSlide;
+		/** Recuo de cada pé diante de uma parede, em cm. Ver FFootAdjustment::Wall. */
+		double LeftWall = 0.0;
+		double RightWall = 0.0;
 		FFootHeight LeftHeight;
 		FFootHeight RightHeight;
 		FFootTrack LeftTrack;

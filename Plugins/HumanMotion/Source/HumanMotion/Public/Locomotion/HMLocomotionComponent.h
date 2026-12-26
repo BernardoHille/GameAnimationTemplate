@@ -444,7 +444,9 @@ private:
 	void UpdateIdle(float DeltaTime);
 	void UpdateFeet(float DeltaTime);
 	/** Slide é o quanto o nó já moveu o pé: a pose lida o inclui, e medir sobre ela desfaria o ajuste a cada quadro. */
-	void TraceFoot(const FFootRig& Rig, FFootTrack& Track, FHMFootGround& Ground, float Slide, float Tilt, float DeltaTime) const;
+	void TraceFoot(const FFootRig& Rig, FFootTrack& Track, FHMFootGround& Ground, float Slide, float Tilt, bool bFloor, float DeltaTime) const;
+	/** Quanto a ponta do pé passa da primeira parede entre o corpo e ela. cm; zero sem parede. */
+	double GetWallOverlap(const FVector& Toe, const FVector& FootForward) const;
 	void PublishAnimationVariables();
 	void BuildBodyInput(float DeltaTime);
 	/** Partes do retrato que dependem de onde a malha está. */
@@ -564,6 +566,8 @@ private:
 	/** O que os traços mediram por último. Parado não há traço novo, e a medida continua valendo até o salto ou o teleporte. */
 	bool bPathKnown = false;
 	bool bPathUneven = false;
+	/** Há algo que o pé pode atravessar perto do corpo, em qualquer direção. */
+	bool bWallNear = false;
 	float PathStairs = 0.0f;
 	double PathIncline = 0.0;
 	/** Altura da malha em que as alturas dos pés foram convertidas. */

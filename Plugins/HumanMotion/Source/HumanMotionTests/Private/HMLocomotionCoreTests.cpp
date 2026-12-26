@@ -1715,6 +1715,21 @@ bool FHMCoreFootAdjustmentTest::RunTest(const FString& Parameters)
 	}
 	TestTrue(FString::Printf(TEXT("Do balanço ao apoio sem salto: %.2f cm por centésimo de contato"), LargestJump), LargestJump < 1.5);
 
+	// Diante de uma parede o pé recua na medida do que entraria, em balanço ou apoiado, mesmo sem nada a acompanhar no piso.
+	FHMFootGround Wall;
+	Wall.WallOverlap = 12.0f;
+	for (const double Contact : { 0.0, 1.0 })
+	{
+		const FFootAdjustment AtWall = GetFootAdjustment(Sole, Wall, Contact, 100.0, Settings);
+		TestNearlyEqual(TEXT("Parede: recua o que entraria"), FFootAdjustment::GetTotalSlide(AtWall.Slide, AtWall.Wall), -12.0, 1.0e-4);
+		TestNearlyEqual(TEXT("Parede: não sai do chão"), AtWall.Lift, 0.0, 1.0e-6);
+	}
+	TestNearlyEqual(TEXT("Quina e parede: vale o maior recuo"), FFootAdjustment::GetTotalSlide(-4.0, 12.0), -12.0, 1.0e-6);
+	TestNearlyEqual(TEXT("Quina atrás e parede à frente: um desconta do outro"), FFootAdjustment::GetTotalSlide(5.0, 12.0), -7.0, 1.0e-6);
+	FHMFootContactSettings NoClearance = Settings;
+	NoClearance.bObstacleClearance = false;
+	TestNearlyEqual(TEXT("Desligado: a parede não mexe no pé"), GetFootAdjustment(Sole, Wall, 0.0, 100.0, NoClearance).Wall, 0.0, 1.0e-6);
+
 	// Diante de um degrau: andando, o pé em balanço passa da quina; parado, um passo de ajuste não tem o que cruzar.
 	FHMFootGround StepAhead = Flat;
 	StepAhead.AheadHeight = StepAhead.EdgeHeight = 18.0f;

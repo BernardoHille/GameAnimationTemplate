@@ -36,6 +36,8 @@ namespace HumanMotion::BodyMechanicsSolverPrivate
 	constexpr double MaxSlideStart = 10.0;
 	constexpr double MaxSlide = 13.0;
 	constexpr double MinSlide = 0.5;
+	/** Maior passo encurtado diante de uma parede: mais que um pé, e a perna já não o acompanharia. */
+	constexpr double MaxWallSlide = 35.0;
 	/** Quanto a pose recebida pode se afastar de um pé preso antes de ele ir com ela. cm e graus. */
 	constexpr double MaxPlantDistance = 14.0;
 	constexpr double MaxPlantAngle = 40.0;
@@ -368,7 +370,12 @@ namespace HumanMotion::BodyMechanics
 		using namespace HumanMotion::BodyMechanicsSolverPrivate;
 
 		FFootAdjustment Adjustment;
-		if (!Ground.bValid || !Settings.bObstacleClearance)
+		if (!Settings.bObstacleClearance)
+		{
+			return Adjustment;
+		}
+		Adjustment.Wall = FMath::Clamp(static_cast<double>(Ground.WallOverlap), 0.0, MaxWallSlide);
+		if (!Ground.bValid)
 		{
 			return Adjustment;
 		}

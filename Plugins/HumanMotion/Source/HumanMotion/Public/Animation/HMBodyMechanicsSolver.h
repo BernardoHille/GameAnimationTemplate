@@ -172,6 +172,11 @@ namespace HumanMotion::BodyMechanics
 		double Tilt = 0.0;
 		/** cm, na direção do pé. Negativo = recuar. */
 		double Slide = 0.0;
+		/** cm que o pé recua para não entrar numa parede. À parte de Slide porque vale também em balanço, sem o atraso de uma mola. */
+		double Wall = 0.0;
+
+		/** O recuo da quina e o da parede não se somam: o maior deles já tira o pé das duas. */
+		static double GetTotalSlide(double Slide, double Wall) { return Slide > 0.0 ? Slide - Wall : FMath::Min(Slide, -Wall); }
 	};
 
 	/**

@@ -179,6 +179,15 @@ namespace HumanMotion::LocomotionComponentPrivate
 	/** Cada passo divide por dois a incerteza da quina: 17 cm entre calcanhar e bola viram 0,5 cm. */
 	constexpr int32 EdgeSearchSteps = 5;
 	constexpr double MinFootDirectionSpeed = 30.0;
+	/** Até onde um pé vai à frente do corpo, e a faixa de altura em que ele passa. Abaixo dela fica o próprio piso. */
+	constexpr double WallSearchRange = 90.0;
+	constexpr double WallSearchBottom = 10.0;
+	constexpr double WallSearchTop = 40.0;
+	/** A sola pode ir rente ao chão, onde a parede e o piso se confundem. */
+	constexpr double MinWallHeight = 5.0;
+	/** Folga entre a ponta e a parede, e quanto adiante da face se procura o topo do que pode ser só um degrau. */
+	constexpr double ToeGap = 1.0;
+	constexpr double StepTreadDepth = 3.0;
 	/** Os atores presos ao personagem (armas, acessórios) mudam pouco: a lista de ignorados não precisa ser refeita todo quadro. */
 	constexpr double GroundQueryRefreshInterval = 0.5;
 
@@ -1437,6 +1446,7 @@ void UHMLocomotionComponent::ForgetPath()
 {
 	bPathKnown = false;
 	bPathUneven = false;
+	bWallNear = false;
 	PathStairs = 0.0f;
 	PathIncline = 0.0;
 }
@@ -1473,6 +1483,10 @@ void UHMLocomotionComponent::UpdateGround(float DeltaTime)
 		bPathKnown = true;
 		const FVector Direction = bMoving ? LastVelocity.GetSafeNormal2D() : BodyForward;
 		const FVector Feet = Character->GetActorLocation() - FVector::UpVector * Character->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+		// A busca de cima para baixo não vê uma parede: os traços dela começam dentro. Aqui só se pergunta se vale a pena olhar pé a pé.
+		const FVector SearchCenter = Feet + FVector::UpVector * (0.5 * (WallSearchBottom + WallSearchTop));
+		const FCollisionShape SearchBox = FCollisionShape::MakeBox(FVector(WallSearchRange, WallSearchRange, 0.5 * (WallSearchTop - WallSearchBottom)));
+		bWallNear = GetWorld()->OverlapBlockingTestByChannel(SearchCenter, FQuat::Identity, GroundTraceChannel, SearchBox, GroundQuery);
 		double Heights[NumPathPoints] = {};
 		int32 NumPoints = 0;
 		int32 NumSteps = 0;
@@ -1533,7 +1547,8 @@ void UHMLocomotionComponent::UpdateFeet(float DeltaTime)
 		BodyOutput = BodyNode->GetOutput();
 		BodyPose = BodyNode->GetPose();
 	}
-	const bool bWanted = IsActiveProfile() && State.bGrounded && (State.StairAlpha > 0.0f || bPathUneven)
+	const bool bFloor = State.StairAlpha > 0.0f || bPathUneven;
+	const bool bWanted = IsActiveProfile() && State.bGrounded && (bFloor || bWallNear)
 		&& (IsFeatureEnabled(EHMLocomotionFeature::FootStabilization) || IsFeatureEnabled(EHMLocomotionFeature::PelvisAdjustment));
 	FHMFootGround* Grounds[] = { &BodyInput.LeftFoot, &BodyInput.RightFoot };
 	for (int32 Side = 0; Side < 2; ++Side)
@@ -1542,7 +1557,7 @@ void UHMLocomotionComponent::UpdateFeet(float DeltaTime)
 		if (bWanted && FootRigs[Side].IsValid())
 		{
 			TraceFoot(FootRigs[Side], FootTracks[Side], *Grounds[Side], Side == 0 ? BodyOutput.LeftFootSlide : BodyOutput.RightFootSlide,
-				Side == 0 ? BodyOutput.LeftFootTilt : BodyOutput.RightFootTilt, DeltaTime);
+				Side == 0 ? BodyOutput.LeftFootTilt : BodyOutput.RightFootTilt, bFloor, DeltaTime);
 		}
 		else
 		{
@@ -1551,7 +1566,36 @@ void UHMLocomotionComponent::UpdateFeet(float DeltaTime)
 	}
 }
 
-void UHMLocomotionComponent::TraceFoot(const FFootRig& Rig, FFootTrack& Track, FHMFootGround& Ground, float Slide, float Tilt, float DeltaTime) const
+double UHMLocomotionComponent::GetWallOverlap(const FVector& Toe, const FVector& FootForward) const
+{
+	using namespace HumanMotion::LocomotionComponentPrivate;
+
+	// A cápsula não cabe numa parede: do corpo até a ponta, a primeira face atingida é o limite do pé.
+	const double Ahead = (Toe - Character->GetActorLocation()) | FootForward;
+	const UWorld* World = GetWorld();
+	if (!World || Ahead <= 0.0)
+	{
+		return 0.0;
+	}
+	const FVector End(Toe.X, Toe.Y, FMath::Max(Toe.Z, FootReferenceHeight + MinWallHeight));
+	const FVector Start = End - FootForward * Ahead;
+	FHitResult Hit;
+	if (!World->LineTraceSingleByChannel(Hit, Start, End + FootForward * ToeGap, GroundTraceChannel, GroundQuery) || Hit.bStartPenetrating
+		|| Hit.ImpactNormal.Z > MinFloorNormal)
+	{
+		return 0.0;
+	}
+	// A lateral de um degrau não é parede: o pé sobe nele, e quem cuida disso é a altura do piso.
+	FHitResult Top;
+	const FVector Tread = Hit.ImpactPoint + FootForward * StepTreadDepth;
+	if (TraceFloor(Tread, MaxStepRise, 0.0, Top))
+	{
+		return 0.0;
+	}
+	return FMath::Max(Ahead + ToeGap - FVector::Dist2D(Start, Hit.ImpactPoint), 0.0);
+}
+
+void UHMLocomotionComponent::TraceFoot(const FFootRig& Rig, FFootTrack& Track, FHMFootGround& Ground, float Slide, float Tilt, bool bFloor, float DeltaTime) const
 {
 	using namespace HumanMotion::LocomotionComponentPrivate;
 
@@ -1581,6 +1625,14 @@ void UHMLocomotionComponent::TraceFoot(const FFootRig& Rig, FFootTrack& Track, F
 	const FVector Advance = FootVelocity * static_cast<double>(DeltaTime);
 	const FVector Toe = GetUnmoved(Ball.TransformPosition(Rig.ToeInBall)) + Advance;
 	const FVector Heel = GetUnmoved(PosedHeel) + Advance;
+	if (bWallNear)
+	{
+		Ground.WallOverlap = static_cast<float>(GetWallOverlap(Toe, FootForward) / HeightScale);
+	}
+	if (!bFloor)
+	{
+		return;
+	}
 	const double FootSpeed = FootVelocity.Size();
 	const FVector Direction = (FootSpeed >= MinFootDirectionSpeed ? FootVelocity : Toe - Heel).GetSafeNormal2D();
 	const double LookAhead = FMath::GetMappedRangeValueClamped(FVector2D(MinLookAheadSpeed, MaxLookAheadSpeed), FVector2D(MinLookAhead, MaxLookAhead), FootSpeed);
