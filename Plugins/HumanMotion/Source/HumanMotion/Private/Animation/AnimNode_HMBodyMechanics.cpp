@@ -283,9 +283,14 @@ void FAnimNode_HMBodyMechanics::CopySettings(const UHMCharacterLocomotionProfile
 	bHasSettings = true;
 }
 
-void FAnimNode_HMBodyMechanics::ResetDynamics(ETeleportType /*InTeleportType*/)
+void FAnimNode_HMBodyMechanics::ResetDynamics(ETeleportType InTeleportType)
 {
-	ResetState();
+	// A engine também manda TeleportPhysics ao agachar, ao levantar e ao sair de uma penetração, e a pose saltaria. Um salto maior que o
+	// limite do componente chega por Input.bTeleported; num menor, as molas seguem de onde estavam.
+	if (InTeleportType == ETeleportType::ResetPhysics)
+	{
+		ResetState();
+	}
 }
 
 void FAnimNode_HMBodyMechanics::ResetState()

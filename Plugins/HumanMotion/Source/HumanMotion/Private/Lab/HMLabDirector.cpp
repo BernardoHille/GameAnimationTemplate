@@ -1696,6 +1696,7 @@ void AHMLabDirector::WriteCaptureInfo() const
 	Info->SetNumberField(TEXT("frameRate"), ActiveFrameRate);
 	Info->SetNumberField(TEXT("count"), CapturedFrames);
 	Info->SetNumberField(TEXT("skippedFrames"), SkippedFrames);
+	Info->SetNumberField(TEXT("failedImages"), FailedImages);
 	if (CapturedFrames > 0)
 	{
 		Info->SetStringField(TEXT("pattern"), TEXT("frame_%05d.") + CaptureExtension);
@@ -1770,7 +1771,7 @@ void AHMLabDirector::NoteCaptureState()
 
 void AHMLabDirector::MarkRecordedSessions()
 {
-	// Inclui a telemetria dos testes automatizados, que o diretor não conhece, e sessões abertas no meio da sequência.
+	// Inclui sessões abertas no meio da sequência. A de um teste automatizado entra na lista, mas é descartada: a gravação o interrompe.
 	const UWorld* World = GetWorld();
 	for (TObjectIterator<UHMCharacterTelemetryComponent> It; It; ++It)
 	{

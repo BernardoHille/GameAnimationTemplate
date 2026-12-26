@@ -106,6 +106,10 @@ struct HUMANMOTION_API FHMLocomotionState
 	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Locomotion")
 	float LastStopTime = 0.0f;
 
+	/** O piso à frente foi medido. Não é, no ar, com o perfil Original ou sem funcionalidade que use a medida. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	bool bPathMeasured = false;
+
 	/** 0 = piso liso, 1 = escada. */
 	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Locomotion")
 	float StairAlpha = 0.0f;
@@ -170,8 +174,6 @@ struct HUMANMOTION_API FHMBodyMechanicsInput
 	float TurnRate = 0.0f;
 	/** Direção pedida pela entrada em relação ao corpo. graus, positivo = direita. Zero sem entrada. */
 	float DesiredFacingDelta = 0.0f;
-	float StairAlpha = 0.0f;
-	float PathSlope = 0.0f;
 
 	/** Cada peso já inclui o liga/desliga da funcionalidade. */
 	float LeanWeight = 0.0f;

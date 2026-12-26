@@ -84,6 +84,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
 	TEnumAsByte<ECollisionChannel> GroundTraceChannel = ECC_Visibility;
 
+	/** Intervalo entre as medições do piso à frente. Zero mede em todo quadro, que é o que o jogador precisa; para figurantes, 0,1 basta. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HumanMotion|Locomotion", meta = (ClampMin = "0", ClampMax = "0.2", Units = "s"))
+	float GroundQueryInterval = 0.0f;
+
 	/** Semente das variações de repouso, para execuções repetíveis. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
 	int32 VariationSeed = 7;
@@ -224,11 +228,13 @@ private:
 	struct FPivot
 	{
 		bool bActive = false;
-		/** Ainda a caminho de TurnPoint. Sempre falso quando o perfil não aprofunda a virada. */
-		bool bSlowing = false;
+		/** Quanto falta do caminho até TurnPoint. Sempre zero quando o perfil não aprofunda a virada. s. */
+		float SlowingTime = 0.0f;
 		/** A velocidade mais lenta da virada e a pedida quando ela foi calculada. */
 		FVector2D TurnPoint = FVector2D::ZeroVector;
 		FVector2D Target = FVector2D::ZeroVector;
+		/** Frenagem decidida ao entrar na virada: reduzir a marcha no meio dela não a enfraquece. cm/s². */
+		float Deceleration = 0.0f;
 		/** Quanto falta para a cápsula terminar a virada. s. */
 		float Remaining = 0.0f;
 		/** O que a previsão de trajetória deve ler depois do movimento. */
@@ -255,6 +261,16 @@ private:
 		/** Quadros em que a busca ainda fica livre depois de um pedido novo. */
 		int32 OpenFrames = 0;
 		bool bDone = false;
+	};
+
+	/** Troca de marcha à espera de um pé. */
+	struct FGaitWait
+	{
+		EHMGait Gait = EHMGait::Walk;
+		bool bActive = false;
+		double StartTime = 0.0;
+		/** Velocidade na troca: a passada que continua acompanha a da cápsula. */
+		float Speed = 0.0f;
 	};
 
 	/** O que a animação de parada em reprodução ainda anda, em cm. */
@@ -320,6 +336,7 @@ private:
 	void UpdateInput(float DeltaTime);
 	void UpdateKinematics();
 	void UpdateGround(float DeltaTime);
+	void ForgetPath();
 	void UpdateMovement(float DeltaTime);
 	void UpdateStop(float DeltaTime);
 	void UpdateEffort(float DeltaTime);
@@ -332,7 +349,10 @@ private:
 	/** Partes do retrato que dependem de onde a malha está. */
 	void UpdateComponentSpaceInput();
 
-	/** O CharacterMovement acabou de mover a malha, que ainda não animou: leva o retrato para o lugar novo. */
+	/**
+	 * O CharacterMovement acabou de mover a malha: leva o retrato para o lugar novo, antes de ela animar. Numa montagem com movimento de
+	 * raiz a ordem é a inversa, e a pose já saiu com o retrato anterior.
+	 */
 	UFUNCTION()
 	void HandleMovementUpdated(float DeltaSeconds, FVector OldLocation, FVector OldVelocity);
 
@@ -355,6 +375,8 @@ private:
 	void UpdateSearchHold(float DeltaTime);
 	/** Suspende a busca enquanto a passada interrompida pousa o pé. Devolve se está esperando. */
 	bool WaitForStep();
+	/** O mesmo na troca entre caminhada e corrida. Ver FHMBrakingSettings::GaitStepSettle. */
+	bool WaitForGaitStep(FAnimNode_MotionMatching* Node);
 	void HoldSearch(FAnimNode_MotionMatching* Node, float Rate = 1.0f);
 	void StopIdleBreak(float BlendTime);
 
@@ -384,6 +406,7 @@ private:
 	FStopTracker Stop;
 	FPivot Pivot;
 	FSearchHold SearchHold;
+	FGaitWait GaitWait;
 	/** Nó com a busca suspensa por nós. Só vale enquanto ConfiguredInstance for a mesma. */
 	FAnimNode_MotionMatching* HeldNode = nullptr;
 	/** Multiplicador de taxa que o nó tinha antes da suspensão. */
@@ -429,7 +452,12 @@ private:
 
 	FCollisionQueryParams GroundQuery;
 	double NextGroundQueryRefresh = 0.0;
+	double NextPathQuery = 0.0;
+	/** O que os traços mediram por último. Parado não há traço novo, e a medida continua valendo até o salto ou o teleporte. */
+	bool bPathKnown = false;
 	bool bPathUneven = false;
+	float PathStairs = 0.0f;
+	double PathIncline = 0.0;
 	/** Altura da malha em que as alturas dos pés foram convertidas. */
 	double FootReferenceHeight = 0.0;
 

@@ -63,16 +63,23 @@ namespace HumanMotion::Locomotion
 	HUMANMOTION_API FVector2D GetPivotTurnPoint(const FVector2D& Velocity, const FVector2D& Target, float Depth);
 
 	/**
-	 * StepPivot em dois trechos: até TurnPoint a Deceleration e dali até a pedida. bSlowing diz em qual deles a virada está, e o passo
-	 * que cruza o ponto usa o que sobrou do tempo no segundo.
+	 * StepPivot em dois trechos: até TurnPoint a Deceleration e dali até a pedida. SlowingTime é quanto falta do primeiro e vale zero no
+	 * segundo; o passo que passa de um para o outro usa neste o que sobrou do tempo. O primeiro acaba no prazo mesmo sem chegar a
+	 * TurnPoint: contra uma parede, a velocidade nunca chega lá.
 	 */
-	HUMANMOTION_API FVector2D StepPivotThrough(const FVector2D& Velocity, const FVector2D& TurnPoint, const FVector2D& Target, float Deceleration, float Acceleration, float DeltaSeconds, bool& bSlowing);
+	HUMANMOTION_API FVector2D StepPivotThrough(const FVector2D& Velocity, const FVector2D& TurnPoint, const FVector2D& Target, float Deceleration, float Acceleration, float DeltaSeconds, float& SlowingTime);
 
 	/** Quanto StepPivot ainda leva para chegar à velocidade pedida, em segundos. */
 	HUMANMOTION_API float GetPivotTime(const FVector2D& Velocity, const FVector2D& Target, float Deceleration, float Acceleration);
 
 	/** Frenagem sem entrada, interpolada pela velocidade entre as marchas do perfil. */
 	HUMANMOTION_API float GetBrakingDeceleration(const UHMCharacterLocomotionProfile& Profile, float Speed);
+
+	/**
+	 * Frenagem de uma virada: a da marcha pedida. Quem entra nela mais rápido que essa marcha freia conforme a velocidade que traz: com a da
+	 * caminhada, vindo de uma corrida, a cápsula ainda andaria um metro depois de o pé da animação já estar parado.
+	 */
+	HUMANMOTION_API float GetPivotDeceleration(const UHMCharacterLocomotionProfile& Profile, EHMGait Gait, float Speed);
 
 	/** v²/2a. Zero se algum valor não servir. */
 	HUMANMOTION_API float GetStopDistance(float Speed, float Deceleration);

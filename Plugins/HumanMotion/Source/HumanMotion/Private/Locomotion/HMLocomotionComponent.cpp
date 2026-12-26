@@ -87,8 +87,8 @@ namespace HumanMotion::LocomotionComponentPrivate
 	constexpr double TurnCruiseFraction = 0.95;
 
 
-	/** Algum pé acabou de tocar o chão, ou vai tocar dentro de Ahead segundos? As curvas de contato do asset valem 1 com o pé apoiado. */
-	bool IsFootLanding(const UAnimSequence& Sequence, double Time, double Ahead, const UHMSkeletonProfile& Bones)
+	/** Algum pé tocou o chão há menos de Behind segundos, ou vai tocar dentro de Ahead? As curvas de contato do asset valem 1 com o pé apoiado. */
+	bool IsFootLanding(const UAnimSequence& Sequence, double Time, double Behind, double Ahead, const UHMSkeletonProfile& Bones)
 	{
 		const double Length = Sequence.GetPlayLength();
 		const auto IsPlanted = [&Sequence, Length](FName Curve, double At)
@@ -98,7 +98,7 @@ namespace HumanMotion::LocomotionComponentPrivate
 		};
 		for (const FName Curve : { Bones.LeftLeg.ContactCurve, Bones.RightLeg.ContactCurve })
 		{
-			if (!Curve.IsNone() && !IsPlanted(Curve, Time) && IsPlanted(Curve, Time + Ahead))
+			if (!Curve.IsNone() && !IsPlanted(Curve, Time - Behind) && IsPlanted(Curve, Time + Ahead))
 			{
 				return true;
 			}
@@ -1093,10 +1093,14 @@ void UHMLocomotionComponent::ResetFilters()
 	Stop = FStopTracker();
 	Pivot = FPivot();
 	SearchHold = FSearchHold();
+	// A marcha não muda num teleporte: com a padrão, o quadro seguinte veria uma troca que não houve.
+	GaitWait = FGaitWait();
+	GaitWait.Gait = State.Gait;
 	GaitSelector.Reset();
 	FootTracks[0] = FFootTrack();
 	FootTracks[1] = FFootTrack();
-	bPathUneven = false;
+	ForgetPath();
+	State.bPathMeasured = false;
 	bHasLastState = false;
 	State.LocalAcceleration = FVector::ZeroVector;
 	State.TurnRate = 0.0f;
@@ -1179,11 +1183,22 @@ bool UHMLocomotionComponent::TraceFloor(const FVector& Point, double Above, doub
 	return World && World->LineTraceSingleByChannel(OutHit, Start, End, GroundTraceChannel, GroundQuery) && !OutHit.bStartPenetrating;
 }
 
+void UHMLocomotionComponent::ForgetPath()
+{
+	bPathKnown = false;
+	bPathUneven = false;
+	PathStairs = 0.0f;
+	PathIncline = 0.0;
+}
+
 void UHMLocomotionComponent::UpdateGround(float DeltaTime)
 {
 	using namespace HumanMotion::LocomotionComponentPrivate;
 
-	if (Clock >= NextGroundQueryRefresh)
+	// Sem ninguém para usar a medição, nenhuma consulta física é feita.
+	const bool bWanted = IsActiveProfile() && (IsFeatureEnabled(EHMLocomotionFeature::Inertia) || IsFeatureEnabled(EHMLocomotionFeature::FootStabilization)
+		|| IsFeatureEnabled(EHMLocomotionFeature::PelvisAdjustment));
+	if (bWanted && Clock >= NextGroundQueryRefresh)
 	{
 		NextGroundQueryRefresh = Clock + GroundQueryRefreshInterval;
 		// Geometria visível, não a de colisão: muita escada colide como rampa, e os pés pisam no que se vê.
@@ -1195,23 +1210,23 @@ void UHMLocomotionComponent::UpdateGround(float DeltaTime)
 		});
 	}
 
-	float StairTarget = 0.0f;
-	double SlopeTarget = 0.0;
-	if (State.bGrounded)
+	// Parado, vale o último piso medido. Sem nenhum, como depois de um salto no lugar, mede uma vez para onde o corpo olha.
+	const bool bMoving = State.CurrentSpeed >= MinTurnAngleSpeed;
+	if (!bWanted || !State.bGrounded)
 	{
-		if (State.CurrentSpeed < MinTurnAngleSpeed)
-		{
-			// Parado, não há caminho à frente: vale o último piso conhecido.
-			return;
-		}
-
-		const FVector Direction = LastVelocity.GetSafeNormal2D();
+		ForgetPath();
+	}
+	else if (!bPathKnown || (bMoving && Clock >= NextPathQuery))
+	{
+		NextPathQuery = Clock + GroundQueryInterval;
+		ForgetPath();
+		bPathKnown = true;
+		const FVector Direction = bMoving ? LastVelocity.GetSafeNormal2D() : BodyForward;
 		const FVector Feet = Character->GetActorLocation() - FVector::UpVector * Character->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
 		double Heights[NumPathPoints] = {};
 		int32 NumPoints = 0;
 		int32 NumSteps = 0;
 		bool bPreviousFlat = false;
-		bPathUneven = false;
 		for (int32 Index = 0; Index < NumPathPoints; ++Index)
 		{
 			FHitResult Hit;
@@ -1247,19 +1262,16 @@ void UHMLocomotionComponent::UpdateGround(float DeltaTime)
 				Covariance += (Index - MeanIndex) * Heights[Index];
 				Variance += FMath::Square(Index - MeanIndex);
 			}
-			SlopeTarget = FMath::RadiansToDegrees(FMath::Atan(Covariance / (Variance * PathPointSpacing)));
+			PathIncline = FMath::RadiansToDegrees(FMath::Atan(Covariance / (Variance * PathPointSpacing)));
 		}
 		// Um degrau só pode ser um meio-fio.
-		StairTarget = 0.5f * static_cast<float>(FMath::Min(NumSteps, 2));
-	}
-	else
-	{
-		bPathUneven = false;
+		PathStairs = 0.5f * static_cast<float>(FMath::Min(NumSteps, 2));
 	}
 
-	const float Rate = 1.0f / (StairTarget > State.StairAlpha ? StairEnterTime : StairExitTime);
-	State.StairAlpha = FMath::FInterpConstantTo(State.StairAlpha, StairTarget, DeltaTime, Rate);
-	State.PathSlope = static_cast<float>(HumanMotion::Locomotion::Smooth(State.PathSlope, SlopeTarget, SlopeTimeConstant, DeltaTime));
+	const float Rate = 1.0f / (PathStairs > State.StairAlpha ? StairEnterTime : StairExitTime);
+	State.StairAlpha = FMath::FInterpConstantTo(State.StairAlpha, PathStairs, DeltaTime, Rate);
+	State.PathSlope = static_cast<float>(HumanMotion::Locomotion::Smooth(State.PathSlope, PathIncline, SlopeTimeConstant, DeltaTime));
+	State.bPathMeasured = bPathKnown;
 }
 
 void UHMLocomotionComponent::UpdateFeet(float DeltaTime)
@@ -1494,11 +1506,34 @@ bool UHMLocomotionComponent::WaitForStep()
 	const auto& Selection = Node->GetMotionMatchingState().SearchResult;
 	const UHMSkeletonProfile& Bones = SkeletonProfile ? *SkeletonProfile : *GetDefault<UHMSkeletonProfile>();
 	if (!Sequence || MotionSet->FindSituation(Selection.SelectedDatabase.Get()) != EHMMotionSituation::Loop
-		|| !IsFootLanding(*Sequence, Player.GetCurrentAssetTime(), Profile->Braking.StepWait, Bones))
+		|| !IsFootLanding(*Sequence, Player.GetCurrentAssetTime(), 0.0, Profile->Braking.StepWait, Bones))
 	{
 		return false;
 	}
 	HoldSearch(Node, Selection.WantedPlayRate);
+	return true;
+}
+
+bool UHMLocomotionComponent::WaitForGaitStep(FAnimNode_MotionMatching* Node)
+{
+	using namespace HumanMotion::LocomotionComponentPrivate;
+
+	const float Settle = Profile->Braking.GaitStepSettle;
+	if (!Node || Settle <= 0.0f || Clock - GaitWait.StartTime >= Settle + Profile->Braking.StepWait)
+	{
+		return false;
+	}
+	const FBlendStackAnimPlayer& Player = Node->AnimPlayers[0];
+	const UAnimSequence* Sequence = Cast<UAnimSequence>(Player.GetAnimationAsset());
+	const UHMSkeletonProfile& Bones = SkeletonProfile ? *SkeletonProfile : *GetDefault<UHMSkeletonProfile>();
+	const UPoseSearchDatabase* Database = Node->GetMotionMatchingState().SearchResult.SelectedDatabase.Get();
+	// Uma parada em reprodução não acompanha a cápsula que volta a acelerar. A partida serve: o fim dela já é o ciclo.
+	if (!Sequence || UHMMotionMatchingLibrary::ClassifyDatabase(Database, Profile->MotionSet) == EHMMotionSituation::Stop
+		|| !IsFootLanding(*Sequence, Player.GetCurrentAssetTime(), Settle, Profile->Braking.StepWait, Bones))
+	{
+		return false;
+	}
+	HoldSearch(Node, Node->GetMotionMatchingState().SearchResult.WantedPlayRate * State.CurrentSpeed / FMath::Max(GaitWait.Speed, 1.0f));
 	return true;
 }
 
@@ -1507,9 +1542,22 @@ void UHMLocomotionComponent::UpdateSearchHold(float DeltaTime)
 	using namespace HumanMotion::LocomotionComponentPrivate;
 
 	const bool bWasHeld = HeldNode != nullptr;
+	if (GaitWait.Gait != State.Gait)
+	{
+		// Entre a corrida e o sprint as passadas se parecem, e a troca direta não arrasta o pé.
+		// Uma segunda troca durante a espera não a renova: a passada em reprodução ainda é a da primeira.
+		if (!GaitWait.bActive)
+		{
+			GaitWait.bActive = (GaitWait.Gait == EHMGait::Walk || State.Gait == EHMGait::Walk) && State.CurrentSpeed > MinTurnRateSpeed;
+			GaitWait.StartTime = Clock;
+			GaitWait.Speed = State.CurrentSpeed;
+		}
+		GaitWait.Gait = State.Gait;
+	}
 	if (Stop.bWaiting)
 	{
 		SearchHold = FSearchHold();
+		GaitWait.bActive = false;
 		return;
 	}
 	// O Animation Blueprint pede a interrupção em um único quadro, o da mudança de estado. Se ele caiu na suspensão, o nó o descartou, e
@@ -1525,6 +1573,12 @@ void UHMLocomotionComponent::UpdateSearchHold(float DeltaTime)
 	const UPoseSearchDatabase* Database = Node ? Node->GetMotionMatchingState().SearchResult.SelectedDatabase.Get() : nullptr;
 	const bool bTurning = Database && (Profile->PivotDatabases.Contains(Database)
 		|| UHMMotionMatchingLibrary::ClassifyDatabase(Database, Profile->MotionSet) == EHMMotionSituation::Pivot);
+	GaitWait.bActive = GaitWait.bActive && bWanted && !bTurning && WaitForGaitStep(Node);
+	if (GaitWait.bActive)
+	{
+		SearchHold = FSearchHold();
+		return;
+	}
 	if (!bTurning)
 	{
 		SearchHold = FSearchHold();
@@ -1555,6 +1609,7 @@ void UHMLocomotionComponent::UpdateSearchHold(float DeltaTime)
 		SearchHold.Gait = State.Gait;
 		SearchHold.Time = 0.0f;
 		SearchHold.OpenFrames = HoldOpenFrames;
+		SearchHold.Rate = 1.0f;
 		SearchHold.bDone = false;
 	}
 	SearchHold.Time += DeltaTime;
@@ -1836,23 +1891,28 @@ void UHMLocomotionComponent::UpdateMovement(float DeltaTime)
 	// O CharacterMovement ainda vai somar a aceleração deste quadro: a velocidade entregue a ele já a desconta. O atrito e a frenagem
 	// ficam fora só durante o movimento; a previsão de trajetória os lê depois dele.
 	const FVector2D Target = Direction * DesiredSpeed;
+	if (!bWasPivoting)
+	{
+		Pivot.Deceleration = Locomotion::GetPivotDeceleration(*Profile, State.Gait, Speed);
+	}
+	const float Deceleration = FMath::Max(Pivot.Deceleration, Gait.PivotDeceleration);
 	if (Gait.PivotDepth <= 0.0f)
 	{
-		Pivot.bSlowing = false;
+		Pivot.SlowingTime = 0.0f;
 	}
 	else if (!bWasPivoting || (Target | Pivot.Target) < FMath::Cos(FMath::DegreesToRadians(PivotReplanAngle)) * Target.Size() * Pivot.Target.Size())
 	{
 		// Um pedido em outro rumo no meio da virada é uma virada nova, a partir da velocidade de agora.
 		Pivot.Target = Target;
 		Pivot.TurnPoint = Locomotion::GetPivotTurnPoint(Velocity, Target, Gait.PivotDepth);
-		Pivot.bSlowing = true;
+		Pivot.SlowingTime = static_cast<float>(FVector2D::Distance(Velocity, Pivot.TurnPoint)) / Deceleration;
 	}
-	const FVector2D Next = Locomotion::StepPivotThrough(Velocity, Pivot.TurnPoint, Target, Gait.PivotDeceleration, Gait.PivotAcceleration, DeltaTime, Pivot.bSlowing);
+	const FVector2D Next = Locomotion::StepPivotThrough(Velocity, Pivot.TurnPoint, Target, Deceleration, Gait.PivotAcceleration, DeltaTime, Pivot.SlowingTime);
 	const FVector2D Given = Next - Direction * (Moving.MaxAcceleration * FMath::Min(MovementInputScale, 1.0f) * DeltaTime);
 	Moving.Velocity.X = Given.X;
 	Moving.Velocity.Y = Given.Y;
-	Pivot.Remaining = Locomotion::GetPivotTime(Pivot.bSlowing ? Pivot.TurnPoint : Next, Target, Gait.PivotDeceleration, Gait.PivotAcceleration)
-		+ (Pivot.bSlowing ? static_cast<float>(FVector2D::Distance(Next, Pivot.TurnPoint)) / Gait.PivotDeceleration : 0.0f);
+	Pivot.Remaining = Locomotion::GetPivotTime(Pivot.SlowingTime > 0.0f ? Pivot.TurnPoint : Next, Target, Deceleration, Gait.PivotAcceleration)
+		+ Pivot.SlowingTime;
 	Pivot.PredictedFriction = Friction;
 	Pivot.PredictedBraking = Moving.BrakingDecelerationWalking;
 	Owned.GroundFriction.Override(Moving.GroundFriction, 0.0f);
@@ -2001,8 +2061,6 @@ void UHMLocomotionComponent::BuildBodyInput(float DeltaTime)
 	BodyInput.TurnRate = State.TurnRate;
 	// Orientado pela câmera, o corpo não vai virar para onde a entrada aponta: não há o que antecipar.
 	BodyInput.DesiredFacingDelta = State.bHasInput && Movement->bOrientRotationToMovement ? static_cast<float>(GetSignedAngle(BodyForward, RequestedDirection)) : 0.0f;
-	BodyInput.StairAlpha = State.StairAlpha;
-	BodyInput.PathSlope = State.PathSlope;
 
 	BodyInput.LeanWeight = GetWeight(EHMLocomotionFeature::ProceduralLean) * GroundWeight;
 	BodyInput.PostureWeight = GetWeight(EHMLocomotionFeature::ProceduralLean) * UprightWeight;

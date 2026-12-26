@@ -34,7 +34,7 @@ struct HUMANMOTION_API FHMGaitSettings
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gait", meta = (ClampMin = "1"))
 	float AccelerationAtSpeed = 800.0f;
 
-	/** Frenagem sem entrada, para quem estava nesta marcha. cm/s². */
+	/** Frenagem sem entrada, a partir da velocidade desta marcha. Entre duas marchas o valor é interpolado pela velocidade. cm/s². */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Gait", meta = (ClampMin = "1"))
 	float BrakingDeceleration = 2000.0f;
 
@@ -122,7 +122,7 @@ struct HUMANMOTION_API FHMBrakingSettings
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Braking")
 	bool bMatchStopAnimation = false;
 
-	/** Quanto o ajuste pode se afastar da frenagem da marcha. */
+	/** Quanto a frenagem média do ajuste pode se afastar da frenagem da marcha. O pico chega ao dobro de MaxMatchScale. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Braking", meta = (ClampMin = "0.2", ClampMax = "1"))
 	float MinMatchScale = 0.65f;
 
@@ -135,6 +135,13 @@ struct HUMANMOTION_API FHMBrakingSettings
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Braking", meta = (ClampMin = "0", ClampMax = "0.15", Units = "s"))
 	float StepWait = 0.0f;
+
+	/**
+	 * Entre a caminhada e a corrida, a animação só troca depois que o pé que acabou de pousar, ou que pousa dentro de StepWait, passa
+	 * este tempo no chão. A velocidade muda na hora. Sem isso, a animação que sai leva o pé apoiado para a frente durante a mistura.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Braking", meta = (ClampMin = "0", ClampMax = "0.2", Units = "s"))
+	float GaitStepSettle = 0.0f;
 };
 
 USTRUCT(BlueprintType)

@@ -400,6 +400,8 @@ private:
 	TWeakObjectPtr<UHMLocomotionComponent> PawnLocomotion;
 	TWeakObjectPtr<UHMBodyControlComponent> PawnBodyControl;
 	int32 PawnFeatureMask = -1;
+	/** Perfil que o teste pôs em vigor. Vazio = o do personagem. */
+	FName ExpectedProfile;
 
 	TMap<FName, FHMBodyControlHandle> BodyHandles;
 	TArray<FHMBodyActionRecord> BodyActions;

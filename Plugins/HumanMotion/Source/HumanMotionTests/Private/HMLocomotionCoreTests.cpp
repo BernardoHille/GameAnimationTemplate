@@ -1437,7 +1437,7 @@ bool FHMCoreLocomotionAccelerationTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("De costas"), GetDirectionalScale(Gait, 180.0f), 0.6f, 1.0e-5f);
 	TestNearlyEqual(TEXT("270 graus é o mesmo lado que -90"), GetDirectionalScale(Gait, 270.0f), 0.9f, 1.0e-5f);
 
-	const UHMCharacterLocomotionProfile* Profile = MakeProfile();
+	UHMCharacterLocomotionProfile* Profile = MakeProfile();
 	using HumanMotion::Locomotion::GetBrakingDeceleration;
 	TestNearlyEqual(TEXT("Frenagem na velocidade de andar"), GetBrakingDeceleration(*Profile, 200.0f), 600.0f, 1.0e-1f);
 	TestNearlyEqual(TEXT("Frenagem na velocidade de correr"), GetBrakingDeceleration(*Profile, 500.0f), 1800.0f, 1.0e-1f);
@@ -1445,6 +1445,17 @@ bool FHMCoreLocomotionAccelerationTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("Acima do sprint não extrapola"), GetBrakingDeceleration(*Profile, 1200.0f), 2400.0f, 1.0e-1f);
 	TestNearlyEqual(TEXT("Abaixo de andar também não"), GetBrakingDeceleration(*Profile, 50.0f), 600.0f, 1.0e-1f);
 	TestNearlyEqual(TEXT("No meio do caminho entre andar e correr"), GetBrakingDeceleration(*Profile, 350.0f), 1200.0f, 1.0f);
+
+	using HumanMotion::Locomotion::GetPivotDeceleration;
+	TestEqual(TEXT("Sem fase própria na marcha pedida, a virada não freia"), GetPivotDeceleration(*Profile, EHMGait::Walk, 500.0f), 0.0f);
+	Profile->Walk.PivotDeceleration = 700.0f;
+	Profile->Run.PivotDeceleration = 1300.0f;
+	Profile->Sprint.PivotDeceleration = 1100.0f;
+	TestNearlyEqual(TEXT("Virada andando"), GetPivotDeceleration(*Profile, EHMGait::Walk, 200.0f), 700.0f, 1.0e-1f);
+	TestNearlyEqual(TEXT("Virada para caminhada, vindo da corrida"), GetPivotDeceleration(*Profile, EHMGait::Walk, 500.0f), 1300.0f, 1.0e-1f);
+	TestNearlyEqual(TEXT("Virada para caminhada, entre as duas"), GetPivotDeceleration(*Profile, EHMGait::Walk, 350.0f), 1000.0f, 1.0f);
+	TestNearlyEqual(TEXT("Acelerando para a corrida, vale a da corrida"), GetPivotDeceleration(*Profile, EHMGait::Run, 250.0f), 1300.0f, 1.0e-1f);
+	TestNearlyEqual(TEXT("Vindo do sprint, nunca menos que a da marcha pedida"), GetPivotDeceleration(*Profile, EHMGait::Run, 700.0f), 1300.0f, 1.0e-1f);
 	return true;
 }
 
@@ -1551,11 +1562,11 @@ bool FHMCoreLocomotionTurnTest::RunTest(const FString& Parameters)
 		const float DeltaSeconds = static_cast<float>(1.0 / Rate);
 		FVector2D Velocity = From;
 		FVector2D Traveled = FVector2D::ZeroVector;
-		bool bSlowing = true;
+		float SlowingTime = static_cast<float>(FVector2D::Distance(From, TurnPoint)) / 2450.0f;
 		double Time = 0.0;
 		while (!Velocity.Equals(Sharp, 0.01) && Time < 5.0)
 		{
-			const FVector2D Next = StepPivotThrough(Velocity, TurnPoint, Sharp, 2450.0f, 800.0f, DeltaSeconds, bSlowing);
+			const FVector2D Next = StepPivotThrough(Velocity, TurnPoint, Sharp, 2450.0f, 800.0f, DeltaSeconds, SlowingTime);
 			Traveled += 0.5 * (Velocity + Next) * DeltaSeconds;
 			Velocity = Next;
 			Time += DeltaSeconds;
@@ -1568,6 +1579,17 @@ bool FHMCoreLocomotionTurnTest::RunTest(const FString& Parameters)
 			Reference = Traveled;
 		}
 		TestTrue(FString::Printf(TEXT("%.0f quadros por segundo: percurso da virada aprofundada"), Rate), Traveled.Equals(Reference, 10.0));
+
+		// Uma parede devolve a zero, a cada quadro, a componente contra ela. O ponto mais lento fica fora de alcance, e a virada tem de
+		// terminar assim mesmo.
+		Velocity = From;
+		SlowingTime = static_cast<float>(FVector2D::Distance(From, TurnPoint)) / 2450.0f;
+		for (double Elapsed = 0.0; Elapsed < 3.0; Elapsed += DeltaSeconds)
+		{
+			Velocity = StepPivotThrough(Velocity, TurnPoint, Sharp, 2450.0f, 800.0f, DeltaSeconds, SlowingTime);
+			Velocity.Y = 0.0;
+		}
+		TestNearlyEqual(FString::Printf(TEXT("%.0f quadros por segundo: rente a uma parede, sai na velocidade pedida"), Rate), Velocity.X, Sharp.X, 1.0);
 	}
 	TestTrue(TEXT("Sem tempo, nada muda"), StepPivot(FVector2D(375.0, 0.0), FVector2D(0.0, 375.0), 1300.0f, 750.0f, 0.0f).Equals(FVector2D(375.0, 0.0)));
 	return true;

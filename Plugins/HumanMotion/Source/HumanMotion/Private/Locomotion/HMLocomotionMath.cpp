@@ -183,19 +183,17 @@ namespace HumanMotion::Locomotion
 		return Slowest * (1.0 - Weight * FMath::Clamp(Finite(Depth), 0.0f, 1.0f));
 	}
 
-	FVector2D StepPivotThrough(const FVector2D& Velocity, const FVector2D& TurnPoint, const FVector2D& Target, float Deceleration, float Acceleration, float DeltaSeconds, bool& bSlowing)
+	FVector2D StepPivotThrough(const FVector2D& Velocity, const FVector2D& TurnPoint, const FVector2D& Target, float Deceleration, float Acceleration, float DeltaSeconds, float& SlowingTime)
 	{
-		if (!bSlowing || !(Deceleration > 0.0f && DeltaSeconds > 0.0f))
+		if (!(SlowingTime > 0.0f && Deceleration > 0.0f && DeltaSeconds > 0.0f))
 		{
 			return StepPivot(Velocity, Target, Deceleration, Acceleration, DeltaSeconds);
 		}
-		const double Needed = FVector2D::Distance(Velocity, TurnPoint) / Deceleration;
-		if (DeltaSeconds < Needed)
-		{
-			return StepPivot(Velocity, TurnPoint, Deceleration, Deceleration, DeltaSeconds);
-		}
-		bSlowing = false;
-		return StepPivot(TurnPoint, Target, Deceleration, Acceleration, static_cast<float>(DeltaSeconds - Needed));
+		const float Needed = static_cast<float>(FVector2D::Distance(Velocity, TurnPoint)) / Deceleration;
+		const float Slowing = FMath::Min3(DeltaSeconds, Needed, SlowingTime);
+		SlowingTime = Slowing < DeltaSeconds ? 0.0f : SlowingTime - Slowing;
+		const FVector2D Slowed = StepPivot(Velocity, TurnPoint, Deceleration, Deceleration, Slowing);
+		return StepPivot(Slowed, Target, Deceleration, Acceleration, DeltaSeconds - Slowing);
 	}
 
 	float GetPivotTime(const FVector2D& Velocity, const FVector2D& Target, float Deceleration, float Acceleration)
@@ -218,6 +216,20 @@ namespace HumanMotion::Locomotion
 			return FMath::Lerp(Profile.Walk.BrakingDeceleration, Profile.Run.BrakingDeceleration, Fraction(Safe, Profile.Walk.Speed, Profile.Run.Speed));
 		}
 		return FMath::Lerp(Profile.Run.BrakingDeceleration, Profile.Sprint.BrakingDeceleration, Fraction(Safe, Profile.Run.Speed, Profile.Sprint.Speed));
+	}
+
+	float GetPivotDeceleration(const UHMCharacterLocomotionProfile& Profile, EHMGait Gait, float Speed)
+	{
+		const FHMGaitSettings& Settings = Profile.GetGait(Gait);
+		const float Safe = Finite(Speed);
+		if (Settings.PivotDeceleration <= 0.0f || Safe <= Settings.Speed)
+		{
+			return Settings.PivotDeceleration;
+		}
+		const float BySpeed = Safe <= Profile.Run.Speed
+			? FMath::Lerp(Profile.Walk.PivotDeceleration, Profile.Run.PivotDeceleration, Fraction(Safe, Profile.Walk.Speed, Profile.Run.Speed))
+			: FMath::Lerp(Profile.Run.PivotDeceleration, Profile.Sprint.PivotDeceleration, Fraction(Safe, Profile.Run.Speed, Profile.Sprint.Speed));
+		return FMath::Max(Settings.PivotDeceleration, BySpeed);
 	}
 
 	float GetStopDistance(float Speed, float Deceleration)

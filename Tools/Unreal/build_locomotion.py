@@ -160,7 +160,7 @@ PROFILES = {
                     slowdown_deceleration=480, turn_acceleration=1100, ground_friction=4.0,
                     pivot_deceleration=1500, pivot_acceleration=610),
         analog=dict(enabled=True, dead_zone=0.05, saturation=0.95, exponent=1.4, run_enter=0.7, run_exit=0.55, downshift_delay=0.15),
-        braking=dict(match_stop_animation=True, min_match_scale=0.65, max_match_scale=1.6, step_wait=0.05),
+        braking=dict(match_stop_animation=True, min_match_scale=0.65, max_match_scale=1.6, step_wait=0.05, gait_step_settle=0.14),
         turning=dict(sharp_angle_start=50, trajectory_curvature=1.0),
         stairs=dict(up_speed_scale=0.86, down_speed_scale=0.82),
         motion_set=True,

@@ -392,6 +392,7 @@ namespace HumanMotion::CoreTestsPrivate
 		State.bStopMatched = true;
 		State.LastStopDistance = 95.5f;
 		State.LastStopTime = 0.4375f;
+		State.bPathMeasured = true;
 		State.StairAlpha = 0.625f;
 		State.PathSlope = 12.5f;
 		State.Effort = 0.3125f;

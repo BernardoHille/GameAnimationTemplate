@@ -476,8 +476,8 @@ namespace HumanMotion::TelemetryExporterPrivate
 		Csv.Boolean(State.bStopMatched);
 		Csv.NumberIf(bHasStop, State.LastStopDistance);
 		Csv.NumberIf(bHasStop, State.LastStopTime, TimeDecimals);
-		Csv.Number(State.StairAlpha);
-		Csv.Number(State.PathSlope);
+		Csv.NumberIf(State.bPathMeasured, State.StairAlpha);
+		Csv.NumberIf(State.bPathMeasured, State.PathSlope);
 		Csv.Number(State.Effort);
 		Csv.Number(State.Breath);
 		Csv.NumberIf(bHasBreath, State.BreathPeriod);

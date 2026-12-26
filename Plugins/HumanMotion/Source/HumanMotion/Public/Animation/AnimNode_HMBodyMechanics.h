@@ -114,7 +114,7 @@ private:
 		double Value = 0.0;
 	};
 
-	/** Estado que passa de um quadro para o outro. Tudo aqui é zerado em ResetDynamics. */
+	/** Estado que passa de um quadro para o outro. Tudo aqui é zerado em ResetState. */
 	struct FDynamics
 	{
 		HumanMotion::Locomotion::FCriticalSpring LeanLateral;

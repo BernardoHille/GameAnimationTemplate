@@ -490,6 +490,21 @@ void UHMTestRunnerSubsystem::Tick(const float DeltaTime)
 		return;
 	}
 
+	if (Phase == EPhase::Running || Phase == EPhase::Finishing)
+	{
+		// Teclas e comandos do laboratório continuam valendo durante o teste.
+		if (FApp::UseFixedTimeStep())
+		{
+			Fail(EHMExecutionStatus::Blocked, TEXT("Uma gravação de imagens começou durante o teste e fixou o passo de tempo. Encerre a gravação e repita."));
+			return;
+		}
+		if (PawnLocomotion.IsValid() && !IsLocomotionApplied(*PawnLocomotion, ExpectedProfile, ActiveOptions.FeatureMask))
+		{
+			Fail(EHMExecutionStatus::Blocked, TEXT("O perfil ou as funcionalidades de locomoção foram trocados por fora durante o teste."));
+			return;
+		}
+	}
+
 	switch (Phase)
 	{
 	case EPhase::Preparing:
@@ -1172,6 +1187,7 @@ void UHMTestRunnerSubsystem::BeginRunning()
 		BeginFinishing();
 		return;
 	}
+	ExpectedProfile = ActiveOptions.LocomotionProfile;
 	BeginStep(0);
 	ApplyStep(Definition->Steps[0]);
 }
@@ -1224,7 +1240,11 @@ void UHMTestRunnerSubsystem::BeginStep(const int32 Index)
 
 	if (!Step.Profile.IsNone())
 	{
-		if (!ApplyLocomotion(PawnLocomotion.Get(), Step.Profile, ActiveOptions.FeatureMask))
+		if (ApplyLocomotion(PawnLocomotion.Get(), Step.Profile, ActiveOptions.FeatureMask))
+		{
+			ExpectedProfile = Step.Profile;
+		}
+		else
 		{
 			Result.Anomalies.Add(FString::Printf(TEXT("O perfil de locomoção %s não pôde ser aplicado no passo %s."), *Step.Profile.ToString(), *Label));
 		}
