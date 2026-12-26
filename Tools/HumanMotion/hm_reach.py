@@ -135,7 +135,7 @@ MEASURES = (
 	Measure("Erro máximo de contato", "cm", 2, "error_max_cm", ("measured", "errorMax"), CONTACT_GOAL),
 	Measure("Erro angular máximo", "graus", 1, "angle_max_deg", ("measured", "angleMax"), ANGLE_GOAL),
 	Measure("Diferença medida no osso do punho", "cm", 2, "wrist_error_cm", ("measured", "wristError"), CONTACT_GOAL),
-	Measure("Arrasto dos pés, na bola", "cm", 2, "foot_drift_cm", ("measured", "footDrift"), FOOT_GOAL),
+	Measure("Arrasto dos pés", "cm", 2, "foot_drift_cm", ("measured", "footDrift"), FOOT_GOAL),
 	Measure("Deslocamento da pelve", "cm", 1, "pelvis_travel_cm", ("measured", "pelvisTravel")),
 	Measure("Subida ou descida da bola do pé", "cm", 2, "foot_lift_cm", ("measured", "footLift")),
 	Measure("Giro pedido ao tronco", "graus", 1, "trunk_turn_deg", ("measured", "trunkTurn")),
