@@ -25,6 +25,7 @@ Uso (console Python do editor, com L_HM_AnimationLab aberto e fora do PIE):
 	run_baseline.start_phase2()
 	run_baseline.start_phase2(runs=[4, 5], tests=["HM_010", "HM_023"], configurations=["A_Original", "C_Realistic"])
 	run_baseline.start_phase2_benchmark()
+	run_baseline.start_phase2_rates()
 	run_baseline.stop()
 """
 
@@ -56,6 +57,9 @@ PHASE2 = {
 }
 BASELINE_FOLDER = "Baseline"
 PHASE2_FOLDER = "Phase2"
+RATES_FOLDER = "Phase2Rates"
+# Marchas, paradas, virada, escada, círculo e toques curtos: onde uma conta dependente da taxa de quadros apareceria.
+RATE_TESTS = ["HM_002", "HM_003", "HM_004", "HM_005", "HM_006", "HM_007", "HM_010", "HM_011", "HM_022", "HM_023", "HM_029", "HM_033"]
 
 _state = None
 
@@ -105,10 +109,11 @@ def phase2_plan(runs=3, tests=None, configurations=None, warmup=True):
 
 
 class Driver:
-	def __init__(self, plan, benchmarks=None, configurations=None, folder=BASELINE_FOLDER):
-		"""benchmarks: as opções de cada um, na ordem de plan. Sem elas, plan é a lista de testes."""
+	def __init__(self, plan, benchmarks=None, configurations=None, folder=BASELINE_FOLDER, rates=None):
+		"""benchmarks: as opções de cada um, na ordem de plan. Sem elas, plan é a lista de testes. rates: teto de quadros por pasta; sem ele, 60."""
 		self.plan, self.benchmarks = plan, benchmarks
 		self.configurations, self.folder = configurations or CONFIGURATIONS, folder
+		self.rates = rates or {}
 		# Os visuais técnicos começam desligados em cada PIE.
 		self.index, self.active, self.setup, self.visuals = 0, False, None, False
 		self.results, self.error = [], ""
@@ -237,7 +242,7 @@ class Driver:
 			options.set_editor_property("configuration", folder)
 			options.set_editor_property("telemetry_level", unreal.HMTelemetryLevel.ADVANCED)
 			options.set_editor_property("run_index", run)
-			options.set_editor_property("max_fps", 60.0)
+			options.set_editor_property("max_fps", self.rates.get(folder, 60.0))
 			options.set_editor_property("output_subfolder", "Reports/" + self.folder)
 			started = runner.start_test(test, options)
 		if not started:
@@ -287,6 +292,19 @@ def start_phase2(runs=3, tests=None, configurations=None, warmup=True):
 	plan = phase2_plan(runs, tests, configurations, warmup)
 	check_ready()
 	_state = Driver(plan, configurations=PHASE2, folder=PHASE2_FOLDER)
+	return "%d testes na fila" % len(plan)
+
+
+def start_phase2_rates(rates=(30, 60, 90, 120), tests=None, configurations=("A_Original", "C_Realistic"), runs=1):
+	"""Os mesmos comandos com tetos de quadros diferentes. O teto não é garantia: a taxa alcançada está em cada resultado."""
+	global _state
+	tests = select(tests or RATE_TESTS, ALL_TESTS, "testes")
+	names = select(list(configurations), PHASE2, "configurações")
+	folders = {"%s_%03dfps" % (name, rate): (name, float(rate)) for rate in rates for name in names}
+	check_ready()
+	plan = [("Aquecimento_%s" % name, name, "HM_003", 0) for name in names]
+	plan += [(folder, name, test, run) for run in range(1, runs + 1) for test in tests for folder, (name, _) in folders.items()]
+	_state = Driver(plan, configurations=PHASE2, folder=RATES_FOLDER, rates={folder: rate for folder, (_, rate) in folders.items()})
 	return "%d testes na fila" % len(plan)
 
 
