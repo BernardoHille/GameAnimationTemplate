@@ -45,7 +45,9 @@ NA = "indisponível"
 MEASURED = "medida"
 DERIVED = "derivada"
 
-EXPECTED_TEST_IDS = ["HM_%03d" % index for index in range(1, 51)]
+EXPECTED_TEST_IDS = ["HM_%03d" % index for index in range(1, 120)]
+# O conjunto da fase 2 não cresce com os testes novos.
+PHASE2_TEST_IDS = EXPECTED_TEST_IDS[:50]
 MIN_RUNS = 3
 POINT_LIMIT = 2000
 
@@ -103,6 +105,21 @@ def pick(node: Any, *path: str) -> Any:
 			return None
 		node = node[match]
 	return node
+
+
+def is_synthetic(run: Any) -> bool:
+	"""Teste conduzido por quadros de duração escolhida, e não pelo relógio da máquina."""
+	return pick(run, "clock", "kind") == "synthetic"
+
+
+def rate_text(run: Any) -> str:
+	"""Cadência pedida. A alcançada, em tempo real, está nas medidas de cada execução."""
+	if not is_synthetic(run):
+		return text_of(pick(run, "maxFps"))
+	rate, longest = number(pick(run, "clock", "framesPerSecond")), number(pick(run, "clock", "longestFrame"))
+	text = "sintético, %s" % format_number(rate, 0)
+	# Quadros iguais têm o mais longo igual ao médio. Fora disso, só a média esconderia o engasgo.
+	return text + (", quadro de até %s ms" % format_number(longest * 1000.0, 0) if rate and longest and longest * rate > 1.05 else "")
 
 
 def text_of(value: Any, fallback: str = NA) -> str:
@@ -1407,8 +1424,10 @@ def mixed_conditions(suite: Suite) -> List[str]:
 	shared = (("configuration", "configuração"), ("pawnClass", "personagem"), ("telemetryLevel", "telemetria"), ("maxFps", "teto de quadros por segundo"),
 		("build", "compilação dos módulos"), ("locomotionProfile", "perfil de locomoção"), ("featureMask", "funcionalidades de locomoção"),
 		("locomotionDigest", "valores do perfil de locomoção"))
+	executed = [run for run in suite.runs if pick(run, "execution") == "Executed"]
+	mixed = ["relógio sintético e tempo real aparecem juntos nesta pasta"] if len({is_synthetic(run) for run in executed}) > 1 else []
 	own = (("inputs", "entradas"), ("strafe", "orientação pela câmera"), ("startMarker", "ponto de partida"))
-	return ["%s varia entre as execuções desta pasta" % label for key, label in shared if differ(suite.runs, key)] + [
+	return mixed + ["%s varia entre as execuções desta pasta" % label for key, label in shared if differ(suite.runs, key)] + [
 		"%s: %s varia entre as execuções" % (group.id, label) for group in suite.groups.values() for key, label in own if differ(group.runs, key)]
 
 
@@ -1547,7 +1566,8 @@ def test_details(document: Document, group: TestGroup, root: Path) -> None:
 		facts: List[Sequence[CellLike]] = [[name, text_of(pick(first, key))] for name, key in (("Descrição", "description"),
 			("Condições iniciais", "initialConditions"), ("Ponto de partida", "startMarker"), ("Resultado esperado", "expected"),
 			("Personagem", "pawnClass"), ("Telemetria", "telemetryLevel"),
-			("Teto de quadros por segundo", "maxFps"), ("Orientar pela câmera", "strafe")) if pick(first, key) not in (None, "")]
+			("Orientar pela câmera", "strafe")) if pick(first, key) not in (None, "")]
+		facts.append(["Quadros por segundo", rate_text(first) if is_synthetic(first) else "teto de %s" % rate_text(first)])
 		messages = sorted({text_of(pick(run, "message")) for run in group.runs if pick(run, "message")})
 		facts += [["Mensagem", message] for message in messages]
 		references = sorted({text_of(pick(run, "knownLimitation")) for run in group.runs if pick(run, "knownLimitation")})
@@ -1704,6 +1724,10 @@ def status_regressions(reference: TestGroup, other: TestGroup) -> List[Tuple[str
 	return found
 
 
+def rate_condition(suite: Suite) -> str:
+	return ", ".join(sorted({rate_text(run) for run in suite.runs if is_synthetic(run) or pick(run, "maxFps") not in (None, "")})) or NA
+
+
 def condition_text(suite: Suite, key: str) -> str:
 	return ", ".join(sorted({text_of(pick(run, key)) for run in suite.runs}))
 
@@ -1728,7 +1752,7 @@ def report_compare(directories: Sequence[Path]) -> Document:
 	for name, suite in zip(names, suites):
 		counts = [len(group.runs) for group in suite.groups.values()]
 		rows.append([name, "%d" % len(suite.groups), "%d" % counts[0] if min(counts) == max(counts) else "%d a %d" % (min(counts), max(counts)),
-			condition_text(suite, "pawnClass"), condition_text(suite, "telemetryLevel"), condition_text(suite, "maxFps")])
+			condition_text(suite, "pawnClass"), condition_text(suite, "telemetryLevel"), rate_condition(suite)])
 		if suite.ignored:
 			document.warning("%s, arquivos ignorados: %s" % (name, ", ".join(suite.ignored)))
 		absent = [test_id for test_id in ids if test_id in reference.groups and test_id not in suite.groups]
@@ -1736,9 +1760,9 @@ def report_compare(directories: Sequence[Path]) -> Document:
 			document.warning("%s, %s: %s" % (name, plural(len(absent), "teste da referência sem resultado", "testes da referência sem resultado"), ", ".join(absent)))
 		for problem in mixed_conditions(suite):
 			document.warning("%s, %s: medianas e totais podem misturar condições diferentes" % (name, problem))
-	document.table(["Configuração", "Testes", "Execuções por teste", "Personagem", "Telemetria", "Teto de quadros por segundo"], rows, "lrrllr")
-	if len({condition_text(suite, "maxFps") for suite in suites}) > 1:
-		document.warning("o teto de quadros por segundo difere entre configurações, o que altera métricas que dependem do intervalo entre quadros")
+	document.table(["Configuração", "Testes", "Execuções por teste", "Personagem", "Telemetria", "Quadros por segundo"], rows, "lrrllr")
+	if len({rate_condition(suite) for suite in suites}) > 1:
+		document.warning("a cadência de quadros pedida difere entre configurações, o que altera métricas que dependem do intervalo entre quadros")
 
 	results: Dict[Tuple[str, str, str], Comparison] = {}
 	states: List[Tuple[str, str, Tuple[str, str, str]]] = []
@@ -2150,7 +2174,7 @@ def report_phase2(folder: Path, root: Path, reference_name: str, chosen: Optiona
 		if suite.ignored:
 			warnings.append("%s, arquivos ignorados: %s" % (name, ", ".join(suite.ignored)))
 		warnings += ["%s, %s: medianas podem misturar condições diferentes" % (name, problem) for problem in mixed_conditions(suite)]
-		lacking[name] = [test_id for test_id in tests or EXPECTED_TEST_IDS
+		lacking[name] = [test_id for test_id in tests or PHASE2_TEST_IDS
 			if executed(suite.groups.get(test_id)) < needed and not not_applicable(suite.groups.get(test_id))]
 		if lacking[name]:
 			warnings.append("%s, execuções que faltam: %s" % (name, ", ".join("%s (%d de %d)" % (test_id, executed(suite.groups.get(test_id)), needed)
@@ -2193,7 +2217,7 @@ def report_phase2(folder: Path, root: Path, reference_name: str, chosen: Optiona
 			document.paragraph("%s tem outra velocidade e levou outro tempo no mesmo percurso em %s: ali, somas em cm e porcentagens cobrem durações diferentes"
 				% (name, ", ".join(changed)))
 
-	goals = phase2_goals(document, names[0], [name for name, _ in others if name not in neutral], tests or EXPECTED_TEST_IDS, ids, results, lacking)
+	goals = phase2_goals(document, names[0], [name for name, _ in others if name not in neutral], tests or PHASE2_TEST_IDS, ids, results, lacking)
 
 	document.heading("Neutralidade")
 	if not neutral:
@@ -2498,7 +2522,9 @@ def difference_text(item: PairedDifference) -> Cell:
 
 def is_control(first: Arm, second: Arm) -> bool:
 	keys = ("pawnClass", "telemetryLevel", "debugDraw", "hud", "locomotionProfile", "featureMask")
-	return bool(first.setup and second.setup) and all(pick(first.setup, key) == pick(second.setup, key) for key in keys)
+	# A interação só aparece em reach_*: nos outros benchmarks os dois lados são None.
+	return bool(first.setup and second.setup) and all(pick(first.setup, key) == pick(second.setup, key) for key in keys) \
+		and all(pick(first.setup, "interaction", key) == pick(second.setup, "interaction", key) for key in ("load", "reachStyle"))
 
 
 def report_benchmark(path: Path) -> Document:
@@ -2668,10 +2694,15 @@ def reference_lines(suite: Suite) -> List[str]:
 		("FootSlideP95", (("footLeft", "slideSpeed", "p95"), ("footRight", "slideSpeed", "p95"))),
 		("StancePathMedian", (("footLeft", "stancePath", "median"), ("footRight", "stancePath", "median"))),
 		("FootPenetrationP95", (("motion", "footPenetration", "p95"),)))
+	# Medidas que não saem no resumo da sessão: só a própria verificação as conhece.
+	checked = ("WindowDragMean", "WindowDragP95", "WindowDragMax", "WindowScrapeP95", "RestYawError")
 	lines = []
 	for test_id in sorted(suite.groups):
 		runs = [run for run in suite.groups[test_id].runs if pick(run, "execution") == "Executed"]
 		measured = [(name, [value for value in (worst_of(run, paths) for run in runs) if value is not None]) for name, paths in fields]
+		for name in checked:
+			values_found = [number(check.get("value")) for run in runs for check in run.get("checks") or [] if check.get("metric") == name]
+			measured.append((name, [value for value in values_found if value is not None]))
 		values = "".join(",%s=%.2f" % (name, max(found)) for name, found in measured if found)
 		if values:
 			lines.append('+OriginalReferences=(Test="%s"%s)' % (test_id, values))

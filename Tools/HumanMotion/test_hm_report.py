@@ -402,7 +402,7 @@ class SuiteTest(ReportTestCase):
 		write_json(folder / "HM_006_run1.json", make_result("HM_006", run=1, quality="Approved"))
 		(folder / "HM_007_run0.json").write_text("{", encoding="utf-8")
 		markdown, page = self.report("suite", "A_Original", stem="suite_A_Original")
-		self.assertIn("46 testes sem resultado nesta pasta", markdown)
+		self.assertIn("%d testes sem resultado nesta pasta" % (len(hm.EXPECTED_TEST_IDS) - 4), markdown)
 		self.assertIn("arquivos ignorados por não serem resultados válidos: HM_007_run0.json", markdown)
 		row = next(line for line in markdown.splitlines() if line.startswith("| HM_001 "))
 		self.assertIn("| 3 | Executado | Aprovado |", row)
@@ -904,6 +904,17 @@ class BenchmarkTest(ReportTestCase):
 		self.assertIn("| Personagens em cena | 5 |", markdown)
 		self.assertIn("| Realistic | 2047 |", markdown)
 
+	def test_cargas_de_interacao_diferentes_nao_sao_controle(self):
+		path = self.root / "Benchmarks" / "reach_01.csv"
+		write_benchmark(path)
+		info = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+		for index, arm in enumerate(info["arms"]):
+			arm["telemetryLevel"] = "Off"
+			arm["interaction"] = {"load": "None" if index == 0 else "Reaching", "reachStyle": "" if index == 0 else "Realistic"}
+		write_json(path.with_suffix(".json"), info)
+		markdown, _ = self.report("benchmark", "reach_01.csv", stem="benchmark_reach_01")
+		self.assertEqual(markdown.count("Controle: configurações idênticas"), 1)
+
 	def test_poucos_blocos_e_sem_sidecar(self):
 		path = self.root / "Benchmarks" / "curto.csv"
 		write_benchmark(path, blocks=4, sidecar=False)
@@ -1000,7 +1011,7 @@ class EditorScriptTest(ReportTestCase):
 		self.assertEqual([entry[0] for entry in measured[200:204]], names[::-1])
 		self.assertEqual(len(set(measured)), 600)
 		self.assertEqual(module.phase2_plan([4], "HM_010", ["C_Realistic"], warmup=False), [("C_Realistic", "C_Realistic", "HM_010", 4)])
-		for wrong in ({"tests": ["HM_051"]}, {"tests": []}, {"configurations": ["C"]}, {"runs": 0}, {"runs": [0]}):
+		for wrong in ({"tests": ["HM_999"]}, {"tests": []}, {"configurations": ["C"]}, {"runs": 0}, {"runs": [0]}):
 			self.assertRaises(ValueError, module.phase2_plan, **wrong)
 
 	def test_plano_da_baseline_nao_mudou(self):
@@ -1107,6 +1118,35 @@ class IndexTest(ReportTestCase):
 
 	def test_comando_invalido(self):
 		self.assertEqual(self.run_tool("nada")[0], 1)
+
+
+class SyntheticClockTest(unittest.TestCase):
+	"""O tempo sintético nunca pode ser lido como uma taxa alcançada pela máquina."""
+
+	@staticmethod
+	def run_with(clock=None, **extra):
+		result = make_result("HM_001", **extra)
+		if clock:
+			del result["maxFps"]
+			result["clock"] = clock
+		return result
+
+	def test_text_says_it_is_synthetic(self):
+		self.assertEqual(hm.rate_text(self.run_with()), "60")
+		steady = self.run_with({"kind": "synthetic", "framesPerSecond": 24.0187, "longestFrame": 1.0 / 24.0, "patternLength": 961})
+		self.assertEqual(hm.rate_text(steady), "sintético, 24")
+		hitch = self.run_with({"kind": "synthetic", "framesPerSecond": 57.1, "longestFrame": 0.1, "patternLength": 2400})
+		self.assertEqual(hm.rate_text(hitch), "sintético, 57, quadro de até 100 ms")
+
+	def test_mixing_with_real_time_is_reported(self):
+		with tempfile.TemporaryDirectory() as root:
+			directory = Path(root)
+			write_json(directory / "HM_001_run1.json", self.run_with(run=1))
+			self.assertFalse(any("sintético" in text for text in hm.mixed_conditions(hm.load_suite(directory))))
+			write_json(directory / "HM_001_run2.json", self.run_with({"kind": "synthetic", "framesPerSecond": 60.0, "longestFrame": 1.0 / 60.0, "patternLength": 1}, run=2))
+			suite = hm.load_suite(directory)
+			self.assertTrue(any("sintético" in text for text in hm.mixed_conditions(suite)))
+			self.assertEqual(hm.rate_condition(suite), "60, sintético, 60")
 
 
 if __name__ == "__main__":

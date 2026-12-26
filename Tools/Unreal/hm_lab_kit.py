@@ -231,6 +231,23 @@ def sky_material():
     return _finish_material(m)
 
 
+def signal_material():
+    """Superfície comum com brilho próprio opcional, para as luzes de estado. AHMTouchTarget muda Tint e Glow durante o jogo."""
+    path = MAT + '/M_HM_Signal'
+    if exists(path):
+        return EAL.load_asset(path)
+    m = AT.create_asset('M_HM_Signal', MAT, unreal.Material, unreal.MaterialFactoryNew())
+    tint = _node(m, 'VectorParameter', -700, 0, parameter_name='Tint', default_value=srgb('5B6367'), group='Signal')
+    glow = _node(m, 'ScalarParameter', -700, 260, parameter_name='Glow', default_value=0.0, group='Signal')
+    light = _node(m, 'Multiply', -350, 200)
+    _wire(tint, '', light, 'A')
+    _wire(glow, '', light, 'B')
+    _to_property(tint, '', unreal.MaterialProperty.MP_BASE_COLOR)
+    _to_property(light, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    _to_property(_node(m, 'Constant', -350, 60, r=0.55), '', unreal.MaterialProperty.MP_ROUGHNESS)
+    return _finish_material(m)
+
+
 def _instance(name, parent, scalars=None, vectors=None):
     path = f'{MAT}/{name}'
     if exists(path):
@@ -255,6 +272,10 @@ def accent(category):
     color = TRAVERSAL if category == 'Traversal' else CATEGORY[category]
     label = category if isinstance(category, str) else f'Zone{category}'
     return _instance(f'MI_HM_Accent_{label}', surface_material(), dict(Roughness=0.8, Noise=0.02, Grid=0.0), dict(Tint=srgb(color)))
+
+
+def signal():
+    return _instance('MI_HM_Signal', signal_material(), dict(Glow=0.0), dict(Tint=srgb('5B6367')))
 
 
 SHAPES = dict(rect=0, ring=1, arrow=2, dash=3, ruler=4)
@@ -523,6 +544,51 @@ def ball(radius):
     _finish(mesh, 60.0)
     sm = bake(mesh, f'SM_HM_Ball_r{int(radius)}', [('Surface', surface('Prop'))], 'hulls', angle=60.0)
     return sm
+
+
+def pad(radius, height, material='Prop'):
+    """Disco baixo com a quina de cima quebrada: a almofada dos alvos de toque e, mais larga e rasa, o aro de luz deles."""
+    edge = min(0.4, height * 0.5)
+    return lathe(f'SM_HM_Pad_r{_number(radius)}_h{_number(height)}', [(0, 0), (radius, 0), (radius, height - edge), (radius - edge, height), (0, height)], material)
+
+
+def post(height):
+    """Haste fina com base e mesa redonda de 15 cm, para apoiar um alvo sem ocupar espaço."""
+    def build(mesh, proxy):
+        for z, radius, thickness, slot in ((0, 11.0, 1.2, 1), (1.2, 1.6, height - 2.7, 1), (height - 1.5, 7.5, 1.5, 0)):
+            _cylinder(mesh, 0, 0, z, radius, thickness, slot)
+            _box(proxy, 0, 0, z, radius * 1.8, radius * 1.8, thickness)
+        return True
+    return _prop(f'SM_HM_Post_{_number(height)}cm', build, [('Top', surface('Prop')), ('Post', surface('Metal'))])
+
+
+def round_stand(radius, height):
+    """Mesa alta redonda de um pé só."""
+    def build(mesh, proxy):
+        _cylinder(mesh, 0, 0, 0, radius * 0.6, 1.5, 1)
+        _cylinder(mesh, 0, 0, 1.5, 3.0, height - 5.5, 1)
+        _cylinder(mesh, 0, 0, height - 4, radius, 4, 0, 48)
+        _box(proxy, 0, 0, 0, radius, radius, 1.5)
+        _box(proxy, 0, 0, 1.5, 6, 6, height - 5.5)
+        # Três caixas cruzadas acompanham o contorno do disco: num raio de 25 cm, a menos de 3 cm.
+        for along, across in ((1.94, 0.92), (1.52, 1.52), (0.92, 1.94)):
+            _box(proxy, 0, 0, height - 4, radius * along, radius * across, 4)
+        return True
+    return _prop(f'SM_HM_RoundStand_r{_number(radius)}_h{_number(height)}', build, [('Top', surface('Wood')), ('Legs', surface('Metal'))])
+
+
+def niche(name, sx, sy, height, opening, sill, clear, depth):
+    """Bloco com um vão na face da frente (-Y): largura, altura do peitoril, altura livre e profundidade do vão."""
+    def build(mesh, proxy):
+        side = (sx - opening) / 2
+        for m in (mesh, proxy):
+            _box(m, 0, 0, 0, sx, sy, sill)
+            _box(m, 0, 0, sill + clear, sx, sy, height - sill - clear)
+            for x in (-1, 1):
+                _box(m, x * (opening + side) / 2, 0, sill, side, sy, clear)
+            _box(m, 0, depth / 2, sill, opening, sy - depth, clear)
+        return True
+    return _prop(name, build, [('Surface', surface('Wall'))])
 
 
 def cyclorama(width=1600.0, depth=900.0, height=500.0, radius=220.0):

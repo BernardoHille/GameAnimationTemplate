@@ -6,7 +6,7 @@ Pela ferramenta execute_python do MCP, com os plugins compilados e depois de bui
 
   /HumanMotionGASP/Data/DA_HM_MotionSet_Relaxed
   /HumanMotionGASP/Data/DA_HM_Locomotion_Original, _Realistic, _Responsive
-  /HumanMotionGASP/Characters/ABP_HM_Character       filho de SandboxCharacter_CMC_ABP, com quatro funções sobrescritas
+  /HumanMotionGASP/Characters/ABP_HM_Character       filho de SandboxCharacter_CMC_ABP, com cinco funções sobrescritas
   /HumanMotionGASP/Characters/ABP_HM_PostProcess     camada de pose e as correções de proporção do original
   /HumanMotionGASP/Characters/BP_HM_Character        recebe HMBodyControl e HMLocomotion
   /HumanMotionGASP/Maps/L_HM_AnimationLab            recebe o personagem de comparação
@@ -84,7 +84,6 @@ def motion_set():
     for gait, name in ((WALK, 'Walk'), (RUN, 'Run')):
         add(situation.START, [f'{name}_F_Starts'], gait)
         add(situation.LOOP, [f'{name}_F_Loops'], gait)
-        add(situation.PIVOT, [f'{name}_F_Turns'], gait)
         add(situation.SPIN, [f'{name}_F_Spins'], gait)
         add(situation.FROM_TRAVERSAL, [f'{name}_FromTraversal'], gait)
         add(situation.LAND_LIGHT, [f'{name}_Lands_Light'], gait)
@@ -92,6 +91,12 @@ def motion_set():
     add(situation.LOOP, ['Run_F_GaitTransitions'], RUN, on_gait_change=True)
     add(situation.START, ['Sprint_Starts'], SPRINT)
     add(situation.LOOP, ['Sprint_Loops'], SPRINT)
+    # Quem vira freia com a velocidade que traz, e não com a da marcha pedida: vindo de um sprint, a virada de caminhada planta o pé
+    # com o corpo ainda a 4 m/s. Nas faixas em comum, a busca decide.
+    add(situation.PIVOT, ['Walk_F_Turns'], WALK, high=260.0)
+    add(situation.PIVOT, ['Run_F_Turns'], WALK, low=215.0, high=480.0)
+    add(situation.PIVOT, ['Run_F_Turns'], RUN, high=480.0)
+    add(situation.PIVOT, ['Sprint_Turns'], WALK | RUN, low=400.0)
     add(situation.PIVOT, ['Sprint_Turns'], SPRINT)
     add(situation.LAND_LIGHT, ['Sprint_Lands_Light'], SPRINT)
     add(situation.LAND_HEAVY, ['Sprint_Lands_Heavy'], SPRINT)
@@ -132,9 +137,17 @@ def _overrides(rows):
 PLANT = [('feet', '', f'PlantSettings_{which}.{name}', value) for which in ('Default', 'Stops')
          for name, value in (('SpeedThreshold', '20.0'), ('UnplantRadius', '40.0'), ('ReplantRadiusRatio', '0.5'))]
 
+# O pé solto pela trava volta para onde a animação o quer. Nas paradas o original usa uma mola de rigidez 250, contra 100 no resto: um
+# passo de 35 cm para juntar os pés acontecia em 0,2 s, a 230 cm/s.
+UNPLANT_SPRING = [('feet', '', 'InterpolationSettings_Stops.UnplantLinearStiffness', '100.0')]
+
 # Rigidez da mola vertical da pelve no Foot Placement (100 no original). Mais alta, a pelve acompanha os degraus; acima deste valor,
 # a descida vira uma queda a cada passo: com 300, a pelve chega a 204 cm/s, contra 158 com 170.
 PELVIS_SPRING = [('pelvis', 'AnimNode_FootPlacement', 'PelvisSettings.LinearStiffness', '170.0')]
+
+# De onde parte a busca do piso, acima do pé (75 cm no original). O personagem só sobe degraus de até 45 cm: com 75, o pé que passa
+# sobre uma mesa baixa acaba em cima dela. Partindo de dentro do móvel, a busca o ignora e vale o piso.
+FLOOR_SEARCH = [('feet', 'AnimNode_FootPlacement', 'TraceSettings.StartOffset', '-50.0')]
 
 # Taxa mínima de reprodução (0,85 no original). Sem ciclos lentos nem stride warping, é ela que permite andar abaixo de 140 cm/s:
 # passo quase igual, cadência menor, como numa caminhada sem pressa.
@@ -165,11 +178,11 @@ PROFILES = {
         stairs=dict(up_speed_scale=0.86, down_speed_scale=0.82),
         motion_set=True,
         motion_matching=dict(stop_blend_time=0.25, pivot_blend_time=0.25, start_blend_time=0.25, loop_blend_time=0.4),
-        overrides=PLANT + PELVIS_SPRING + SLOW_CADENCE,
+        overrides=PLANT + UNPLANT_SPRING + FLOOR_SEARCH + PELVIS_SPRING + SLOW_CADENCE,
         lean=dict(lateral_scale=0.4, max_lateral=12.0, longitudinal_scale=0.1, max_forward=2.0, max_backward=4.0, frequency=8.0,
                   pelvis_share=0.35, pelvis_shift_per_degree=0.7),
         posture=dict(comfort_pitch_slow=14.0, comfort_pitch_fast=24.0, fast_speed=585.0, excess_removal=0.6, max_correction=18.0),
-        feet=dict(obstacle_clearance=True, swing_clearance=4.0, max_lift=28.0, max_reach=10.0, raise_frequency=32.0, lower_frequency=14.0),
+        feet=dict(obstacle_clearance=True, swing_clearance=4.0, max_lift=28.0, max_reach=26.0, step_out_lift=5.0, raise_frequency=32.0, lower_frequency=14.0),
         pelvis=dict(max_drop=9.0, frequency=16.0, weight_shift=0.8),
         secondary=dict(hip_yaw=1.5, thorax_yaw=2.0, head_lead=0.35, max_head_lead=28.0, chest_lead_share=0.35, lead_frequency=8.0,
                        head_stabilization=0.35, shoulder_frequency=6.0, shoulder_lag=0.5),
@@ -196,11 +209,11 @@ PROFILES = {
         stairs=dict(up_speed_scale=0.95, down_speed_scale=0.92),
         motion_set=False,
         motion_matching=dict(stop_blend_time=0.2, pivot_blend_time=0.2, start_blend_time=0.2, loop_blend_time=0.0),
-        overrides=PLANT + PELVIS_SPRING,
+        overrides=PLANT + UNPLANT_SPRING + FLOOR_SEARCH + PELVIS_SPRING,
         lean=dict(lateral_scale=0.3, max_lateral=9.0, longitudinal_scale=0.1, max_forward=2.0, max_backward=3.0, frequency=12.0,
                   pelvis_share=0.35, pelvis_shift_per_degree=0.6),
         posture=dict(comfort_pitch_slow=14.0, comfort_pitch_fast=26.0, fast_speed=700.0, excess_removal=0.6, max_correction=22.0),
-        feet=dict(obstacle_clearance=True, swing_clearance=4.0, max_lift=28.0, max_reach=10.0, raise_frequency=36.0, lower_frequency=16.0),
+        feet=dict(obstacle_clearance=True, swing_clearance=4.0, max_lift=28.0, max_reach=26.0, step_out_lift=5.0, raise_frequency=36.0, lower_frequency=16.0),
         pelvis=dict(max_drop=9.0, frequency=18.0, weight_shift=0.0),
         secondary=dict(hip_yaw=0.0, thorax_yaw=0.0, head_lead=0.25, max_head_lead=24.0, chest_lead_share=0.3, lead_frequency=11.0,
                        head_stabilization=0.25, shoulder_frequency=9.0, shoulder_lag=0.35),
@@ -255,12 +268,20 @@ def _anim_blueprint(name, parent_class):
     return AT.create_asset(name, CHARACTERS, unreal.AnimBlueprint, factory)
 
 
-# Só estas quatro funções mudam. As ligadas a pinos por Property Access não podem ser sobrescritas num filho: o compilador
+# Só estas cinco funções mudam. As ligadas a pinos por Property Access não podem ser sobrescritas num filho: o compilador
 # resolve a chamada para a classe-pai.
 OVERRIDES = {
     'Update_Trajectory': '''(fn `Update_Trajectory` :threadsafe true
   (`parent.Update_Trajectory`)
-  (set `self.Trajectory` (`HMMotionMatchingLibrary.BendTrajectory` (`self.Trajectory`) (`self.HM_TrajectoryTurnRate`) 90.0)))
+  (set `self.Trajectory` (`HMMotionMatchingLibrary.TurnTrajectory` (`HMMotionMatchingLibrary.StopTrajectory`
+    (`HMMotionMatchingLibrary.BendTrajectory` (`self.Trajectory`) (`self.HM_TrajectoryTurnRate`) 90.0)
+    (`self.HM_TrajectoryStopDistance`) (`self.HM_TrajectoryStopTime`))
+    (`self.HM_TrajectoryFacing`) (`self.HM_TrajectoryFacingTime`))))
+''',
+    # O template só vira o corpo parado com a mira ligada ou ao acabar de parar. MoveTo também precisa disso.
+    'ShouldTurnInPlace': '''(fn `ShouldTurnInPlace` :threadsafe true
+  (returns (ReturnValue :type Boolean))
+  (return (or (`parent.ShouldTurnInPlace`) (`self.HM_TurnInPlace`))))
 ''',
     'Update_MotionMatching': '''(fn `Update_MotionMatching` :threadsafe true
   (params (Context :type "AnimUpdateContext Structure (by ref)") (Node :type "AnimNodeReference Structure (by ref)"))
@@ -318,6 +339,11 @@ async def character_anim_blueprint(call_tool):
         'HM_MotionSet': BEL.get_object_reference_type(_cpp('HMMotionSet')),
         'HM_Tuning': BEL.get_struct_type(unreal.HMMotionMatchingTuning.static_struct()),
         'HM_TrajectoryTurnRate': BEL.get_basic_type_by_name('real'),
+        'HM_TrajectoryStopDistance': BEL.get_basic_type_by_name('real'),
+        'HM_TrajectoryStopTime': BEL.get_basic_type_by_name('real'),
+        'HM_TrajectoryFacing': BEL.get_basic_type_by_name('real'),
+        'HM_TrajectoryFacingTime': BEL.get_basic_type_by_name('real'),
+        'HM_TurnInPlace': BEL.get_basic_type_by_name('bool'),
         'HM_RestartSearch': BEL.get_basic_type_by_name('bool'),
     }
     for name, kind in variables.items():

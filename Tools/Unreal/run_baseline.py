@@ -16,8 +16,15 @@ C_Realistic      BP_HM_Character com o perfil Realistic.
 D_Responsive     BP_HM_Character com o perfil Responsive.
 Cada resultado só é aceito se o perfil e a máscara forem lidos de volta no próprio personagem durante o teste.
 
+FASE 3: quanto custa perceber e tocar, com os personagens parados.
+A_None           Percepção, interação e alcance desligados.
+B_Idle           Percepção ligada, ninguém toca nada.
+C_Realistic      Cada personagem toca, em ciclo, um alvo só dele, com o estilo Realistic.
+D_Responsive     O mesmo, com o estilo Responsive.
+
 O roteiro anda pelo tick do editor. Quem o chama recebe a resposta na hora e acompanha por
-progress.json (benchmark_progress.json no benchmark), em Saved/HumanMotion/Reports/Baseline ou Reports/Phase2. Nada é salvo no projeto.
+progress.json (benchmark_progress.json no benchmark), em Saved/HumanMotion/Reports/Baseline, Reports/Phase2 ou Reports/Phase3. As medidas dos
+benchmarks ficam em Saved/HumanMotion/Benchmarks. Nada é salvo no projeto.
 
 Uso (console Python do editor, com L_HM_AnimationLab aberto e fora do PIE):
 	import sys; sys.path.append(unreal.Paths.project_dir() + 'Tools/Unreal'); import run_baseline; run_baseline.start()
@@ -26,6 +33,7 @@ Uso (console Python do editor, com L_HM_AnimationLab aberto e fora do PIE):
 	run_baseline.start_phase2(runs=[4, 5], tests=["HM_010", "HM_023"], configurations=["A_Original", "C_Realistic"])
 	run_baseline.start_phase2_benchmark()
 	run_baseline.start_phase2_rates()
+	run_baseline.start_reach_benchmark()
 	run_baseline.stop()
 """
 
@@ -39,7 +47,9 @@ LAB_MAP = "/HumanMotionGASP/Maps/L_HM_AnimationLab"
 ORIGINAL = "/Game/Blueprints/SandboxCharacter_CMC.SandboxCharacter_CMC_C"
 DERIVED = "/HumanMotionGASP/Characters/BP_HM_Character.BP_HM_Character_C"
 BASELINE_TESTS = ["HM_%03d" % index for index in range(1, 31)]
-ALL_TESTS = ["HM_%03d" % index for index in range(1, 51)]
+ALL_TESTS = ["HM_%03d" % index for index in range(1, 120)]
+# Os da fase 2. O conjunto não cresce: uma série nova continua comparável às antigas.
+PHASE2_TESTS = ALL_TESTS[:50]
 # Um representante de cada família: marchas, paradas, inversão, círculo, rampa, escada, transposição e sequência.
 MAIN_TESTS = ["HM_002", "HM_003", "HM_004", "HM_006", "HM_011", "HM_019", "HM_022", "HM_026", "HM_029", "HM_030"]
 # nome: (classe, HUD e visuais ligados, perfil de locomoção, funcionalidades). Perfil vazio e máscara -1 = o que o personagem traz.
@@ -58,6 +68,7 @@ PHASE2 = {
 BASELINE_FOLDER = "Baseline"
 PHASE2_FOLDER = "Phase2"
 RATES_FOLDER = "Phase2Rates"
+PHASE3_FOLDER = "Phase3"
 # Marchas, paradas, virada, escada, círculo e toques curtos: onde uma conta dependente da taxa de quadros apareceria.
 RATE_TESTS = ["HM_002", "HM_003", "HM_004", "HM_005", "HM_006", "HM_007", "HM_010", "HM_011", "HM_022", "HM_023", "HM_029", "HM_033"]
 
@@ -96,7 +107,7 @@ def phase2_plan(runs=3, tests=None, configurations=None, warmup=True):
 	As configurações se alternam a cada teste: interrompida, a série tem o mesmo número de repetições de todas, medidas nas mesmas
 	condições da máquina. A ordem delas se inverte a cada repetição.
 	"""
-	tests = select(tests, ALL_TESTS, "testes")
+	tests = select(PHASE2_TESTS if tests is None else tests, ALL_TESTS, "testes")
 	names = select(configurations, PHASE2, "configurações")
 	numbers = list(range(1, runs + 1)) if isinstance(runs, int) else [int(run) for run in runs]
 	if not numbers or min(numbers) < 1:
@@ -244,11 +255,15 @@ class Driver:
 			options.set_editor_property("run_index", run)
 			options.set_editor_property("max_fps", self.rates.get(folder, 60.0))
 			options.set_editor_property("output_subfolder", "Reports/" + self.folder)
+			self.customize(options)
 			started = runner.start_test(test, options)
 		if not started:
 			self.finish("não iniciou: %s" % runner.get_last_result().get_editor_property("message"))
 			return
 		self.active, self.confirmed, self.observed = True, False, "nada lido"
+
+	def customize(self, options):
+		"""Para os roteiros que derivam deste: últimos ajustes nas opções do teste atual."""
 
 	def collect(self, runner):
 		"""Guarda o resultado. Falso se o teste mediu outra configuração, o que encerra o roteiro."""
@@ -308,7 +323,8 @@ def start_phase2_rates(rates=(30, 60, 90, 120), tests=None, configurations=("A_O
 	return "%d testes na fila" % len(plan)
 
 
-def make_arm(name, pawn, level, hud=False, draw=False, profile="", mask=-1):
+def make_arm(name, pawn, level, hud=False, draw=False, profile="", mask=-1, load=None, style=""):
+	"""load: o que a percepção, a interação e o alcance fazem durante a medição. Sem ele, ficam como o personagem os traz."""
 	arm = unreal.HMBenchmarkArm()
 	arm.set_editor_property("name", name)
 	arm.set_editor_property("pawn_class", unreal.load_class(None, pawn))
@@ -317,6 +333,9 @@ def make_arm(name, pawn, level, hud=False, draw=False, profile="", mask=-1):
 	arm.set_editor_property("debug_draw", draw)
 	arm.set_editor_property("locomotion_profile", profile or "None")
 	arm.set_editor_property("feature_mask", mask)
+	if load is not None:
+		arm.set_editor_property("interaction_load", load)
+	arm.set_editor_property("reach_style", style or "None")
 	return arm
 
 
@@ -346,6 +365,14 @@ def start_benchmark(blocks=24, frames=90, seed=1, name="overhead", arms=None):
 	return "benchmark %s na fila" % name
 
 
+def check_totals(characters):
+	"""Totais de personagens em cena, um benchmark para cada um."""
+	totals = [characters] if isinstance(characters, int) else [int(total) for total in characters]
+	if not totals or min(totals) < 1 or max(totals) > 25:
+		raise ValueError("personagens: de 1 a 25")
+	return totals
+
+
 def start_phase2_benchmark(characters=(1, 5, 10), configurations=None, blocks=24, frames=90, seed=1):
 	"""Custo por quadro de cada configuração, com telemetria desligada, um benchmark para cada total de personagens em cena.
 
@@ -353,9 +380,7 @@ def start_phase2_benchmark(characters=(1, 5, 10), configurations=None, blocks=24
 	"""
 	global _state
 	names = select(configurations, PHASE2, "configurações")
-	totals = [characters] if isinstance(characters, int) else [int(total) for total in characters]
-	if not totals or min(totals) < 1 or max(totals) > 25:
-		raise ValueError("personagens: de 1 a 25")
+	totals = check_totals(characters)
 	check_ready()
 	benchmarks = []
 	for total in totals:
@@ -365,6 +390,28 @@ def start_phase2_benchmark(characters=(1, 5, 10), configurations=None, blocks=24
 			arms.append(make_arm(name, pawn, unreal.HMTelemetryLevel.OFF, hud=hud, profile=profile, mask=mask))
 		benchmarks.append(make_benchmark("phase2_%02d" % total, arms, blocks, frames, seed, total))
 	_state = Driver(["%d personagens" % total for total in totals], benchmarks, configurations=PHASE2, folder=PHASE2_FOLDER)
+	return "%d benchmarks na fila" % len(benchmarks)
+
+
+def start_reach_benchmark(characters=(1, 5, 10, 20), blocks=24, frames=90, seed=1):
+	"""Custo de perceber e de tocar, com telemetria desligada, um benchmark para cada total de personagens em cena.
+
+	O custo por quadro é a diferença entre as configurações do mesmo benchmark. As colunas counter_ do CSV e internalCounters do JSON são outra
+	medida: o que os próprios componentes contaram, em média por personagem.
+	"""
+	global _state
+	totals = check_totals(characters)
+	check_ready()
+	loads = unreal.HMInteractionLoad
+	benchmarks = []
+	for total in totals:
+		arms = [make_arm(name, DERIVED, unreal.HMTelemetryLevel.OFF, load=load, style=style) for name, load, style in (
+			("A_None", loads.NONE, ""), ("B_Idle", loads.IDLE, ""), ("C_Realistic", loads.REACHING, "Realistic"), ("D_Responsive", loads.REACHING, "Responsive"))]
+		benchmark = make_benchmark("reach_%02d" % total, arms, blocks, frames, seed, total)
+		# Depois de voltar ao marcador o corpo leva cerca de 2 s para assentar.
+		benchmark.set_editor_property("respawn_settle_seconds", 2.0)
+		benchmarks.append(benchmark)
+	_state = Driver(["%d personagens" % total for total in totals], benchmarks, folder=PHASE3_FOLDER)
 	return "%d benchmarks na fila" % len(benchmarks)
 
 

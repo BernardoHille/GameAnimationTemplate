@@ -126,6 +126,50 @@ class Builder:
     def marker(self, name, x, y, z, yaw):
         self.markers[name] = (x, y, z, yaw)
 
+    def start(self, name, x, y, yaw, color, folder):
+        """Marcador com o lugar dos pés no piso. Devolve a função que leva (frente, direita), a partir dele, para o mundo."""
+        self.marker(name, x, y, 0, yaw)
+        self.decal('ring', x, y, 64, 64, 4, color=color, folder=folder, label=f'Partida {name}')
+        ahead, right = self._along(yaw, 0), self._along(yaw + 90, 0)
+        return lambda f, r=0.0: (x + ahead.x * f + right.x * r, y + ahead.y * f + right.y * r)
+
+    def sign(self, letter, name, notes, x, y, zone, folder):
+        """Letreiro de estação, voltado para quem chega pelo sul: letra, nome e o que observar."""
+        self.block(x, y, 0, 130, 8, 92, material='Sign', label=f'Letreiro {letter}', folder=folder)
+        self.block(x, y, 92, 130, 8, 4, accent=zone, label=f'Letreiro {letter} cor', folder=folder, bevel=0.5)
+        nx, ny = x + 58, y - 4.6
+        self.wall_text(letter, nx, ny, 73, 30, -90, color='E9ECEC', folder=folder, align='left')
+        self.wall_text(name, nx, ny, 48, 12, -90, color='E9ECEC', folder=folder, align='left')
+        for index, note in enumerate(notes):
+            self.wall_text(note, nx, ny, 32 - index * 11, 7.5, -90, color='AEB6B9', folder=folder, align='left')
+
+    def touch(self, name, position, z, folder, mesh=None, height=2.0, light=None, normal=None, fingers=None, collision=None, points=None, **props):
+        """Alvo de toque apoiado em (position, z). normal = para fora do apoio; fingers = para onde os dedos apontam.
+
+        height = da base do objeto ao ponto de contato, na normal. points = um dicionário por ponto, com as propriedades de
+        HMInteractionPoint; sem ele, um só ponto no alto do objeto. props são propriedades do ator.
+        """
+        rotation = unreal.MathLibrary.make_rot_from_zx(normal or V(0, 0, 1), fingers or V(0, 1, 0))
+        actor = EAS.spawn_actor_from_class(unreal.HMTouchTarget, V(position[0], position[1], z), rotation)
+        self.register(actor, name, folder)
+        actor.set_editor_property('target_id', name)
+        for key, value in props.items():
+            actor.set_editor_property(key, value)
+        actor.get_editor_property('mesh').set_static_mesh(mesh or kit.pad(4.5, 2))
+        if collision:
+            actor.get_editor_property('mesh').set_collision_profile_name(collision)
+        halo = actor.get_editor_property('light')
+        halo.set_static_mesh(light or kit.pad(6, 0.6))
+        halo.set_material(0, kit.signal())
+        described = []
+        for values in points or [{}]:
+            point = unreal.HMInteractionPoint()
+            for key, value in {'id': 'Touch', 'transform': unreal.Transform(location=V(0, 0, height)), **values}.items():
+                point.set_editor_property(key, value)
+            described.append(point)
+        actor.get_editor_property('target').set_editor_property('points', described)
+        return actor
+
     def rect_frame(self, x0, x1, y0, y1, width, color, folder):
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         for y in (y0, y1):
@@ -204,8 +248,8 @@ SUMMARY = {
     3: 'rampas de 5° a 30°',
     4: 'degraus de 10 a 25 cm, com patamar',
     5: 'alturas de 30 a 200 cm',
-    6: 'paredes, cantos, corredores e vãos',
-    7: 'móveis e objetos em escala real',
+    6: 'paredes, corredores e vãos; estações E e I',
+    7: 'móveis e objetos; estações A a D, F a H e J',
     8: 'plataformas, corpos soltos e ragdoll',
     9: 'fundo neutro e régua de altura',
 }
@@ -431,6 +475,9 @@ def zone_awareness(b):
         b.wall_text(f'{ceiling}', cx, cy - 210.8, ceiling + 7, 12, -90, folder=f)
         caption(f'{ceiling}', cx, cy - 260, 24, kit.CATEGORY[accent])
 
+    station_obstacles(b)
+    station_approach(b)
+
 
 def zone_objects(b):
     f = 'Zona 07/Objetos'
@@ -490,6 +537,226 @@ def zone_objects(b):
         b.mesh(kit.ball(radius), x, 7250, radius, 0, f'Esfera {radius * 2} cm', f, movable=True)
         caption(f'{radius * 2}', x, 7195)
     caption('caixas e esferas: aresta e diâmetro em cm', 7925, 6890)
+
+    for station in (station_table, station_heights, station_selection, station_lateral, station_cancel, station_moving, station_distance, station_natural):
+        station(b)
+
+
+# ------------------------------------------------------------------ estações de alcance (fase 3)
+#
+# Cada uma tem os seus marcadores Reach.* e os seus alvos Touch_<letra>_*. Dos marcadores de uma estação, os alvos das outras ficam a
+# mais de 350 cm, o raio da percepção: o que se observa ali não depende das vizinhas. Quem parte de um marcador tem um móvel a
+# EDGE cm: os 30 da cápsula, mais a folga que o planejador de posição pede.
+EDGE = 36
+UP = V(0, 0, 1)
+SOUTH, WEST = V(0, -1, 0), V(-1, 0, 0)
+
+
+def station_table(b):
+    """A: o caso de referência do contato. Profundidade medida a partir da borda da mesa."""
+    f, color = 'Zona 07/Estação A', kit.CATEGORY[7]
+    at = b.start('Reach.Table', 6480, 7500, 90, color, f)
+    b.mesh(kit.table('SM_HM_Table_160x100x75', 160, 100, 75), *at(EDGE + 50), label='Mesa de referência', folder=f)
+    for depth in (15, 30, 45, 60, 80):
+        b.touch(f'Touch_A_{depth}', at(EDGE + depth), 75, f)
+        b.floor_text(f'{depth}', *at(EDGE + depth, 13), 7, 90, z=75.6, folder=f, color=INK)
+    b.sign('A', 'Mesa de referência', ('números: cm a partir da borda', 'observe mão, tronco e pés'), 6640, 7560, 7, f)
+
+
+def station_heights(b):
+    """B: a mesma distância horizontal em todas as alturas."""
+    f, color = 'Zona 07/Estação B', kit.CATEGORY[7]
+    at = b.start('Reach.Heights', 6900, 7500, 90, color, f)
+    b.block(*at(45 + 15), 0, 44, 30, 205, material='Concrete', label='Coluna de alturas', folder=f)
+    for height in (20, 40, 60, 75, 90, 110, 130, 150, 170, 190):
+        b.touch(f'Touch_B_{height}', at(45), height, f, normal=SOUTH, fingers=UP)
+        x, y = at(45, 14)
+        b.wall_text(f'{height}', x, y - 0.6, height, 7, -90, folder=f)
+    b.sign('B', 'Alturas', ('de 20 a 190 cm de altura', 'observe joelhos, tronco e ombro'), 7020, 7560, 7, f)
+
+
+def station_lateral(b):
+    """C: alvos em volta do corpo. Hastes sem colisão, porque a cápsula não passaria entre elas."""
+    f, color = 'Zona 07/Estação C', kit.CATEGORY[7]
+    x, y, radius, height = 7760, 7500, 50, 105
+    at = b.start('Reach.Lateral', x, y, 90, color, f)
+    for angle in (0, 45, 90, 135, 180, -135, -90, -45):
+        name = f'{"L" if angle < 0 else "R" if 0 < angle < 180 else ""}{abs(angle)}'
+        direction = b._along(90 + angle, 0)
+        place = x + direction.x * radius, y + direction.y * radius
+        b.mesh(kit.post(height - 2), *place, label=f'Haste {name}', folder=f).static_mesh_component.set_collision_profile_name('NoCollision')
+        b.touch(f'Touch_C_{name}', place, height - 2, f, fingers=direction, collision='NoCollision', points=[{'min_distance': 25.0}])
+        b.floor_text(f'{angle}°', x + direction.x * (radius + 24), y + direction.y * (radius + 24), 9, 90, folder=f, color=MUTED)
+    b.decal('arrow', *at(20), 26, 16, 4, color, yaw=90, folder=f, label='Frente')
+    b.sign('C', 'Alcance lateral', ('fique de pé no círculo', 'observe quando ele se vira'), 7900, 7560, 7, f)
+
+
+def station_distance(b):
+    """D: um só alvo e uma partida por distância, para que só a distância mude entre os casos."""
+    f, color = 'Zona 07/Estação D', kit.CATEGORY[7]
+    x, y, distances = 7720, 7990, (30, 45, 60, 75, 90, 120, 150, 200, 250, 300)
+    # Sem colisão: a 30 cm, a cápsula já encosta na haste.
+    b.mesh(kit.post(98), x, y, label='Haste', folder=f).static_mesh_component.set_collision_profile_name('NoCollision')
+    b.touch('Touch_D', (x, y), 98, f, fingers=V(1, 0, 0), collision='NoCollision', points=[{'min_distance': 25.0}])
+    b.decal('rect', x - (distances[0] + distances[-1]) / 2, y, distances[-1] - distances[0], 3, color=color, folder=f, label='Linha')
+    for distance in distances:
+        b.marker(f'Reach.Distance.{distance}', x - distance, y, 0, 0)
+        b.decal('rect', x - distance, y, 40, 3, color=color, yaw=90, folder=f, label=f'Partida {distance}')
+        b.floor_text(f'{distance}', x - distance, y + 32, 10, 0, folder=f, color=INK)
+    b.sign('D', 'Distâncias', ('números: cm até o alvo', 'observe braço, tronco e passo'), 7570, 8110, 7, f)
+
+
+def station_selection(b):
+    """F: cinco objetos ao alcance da mesma mão. A prioridade e o anteparo mudam quem é escolhido."""
+    f, color = 'Zona 07/Estação F', kit.CATEGORY[7]
+    at = b.start('Reach.Selection', 7320, 7500, 90, color, f)
+    b.mesh(kit.table('SM_HM_Table_75cm', 160, 80, 75), *at(EDGE + 40), label='Mesa de seleção', folder=f)
+    for index, (depth, right, priority) in enumerate(((24, 0, 0.5), (13, -12.5, 0.9), (13, 12.5, 0.5), (35, -12.5, 0.2), (35, 12.5, 0.5))):
+        b.touch(f'Touch_F_{index + 1}', at(EDGE + depth, right), 75, f, mesh=kit.block(8, 8, 6, bevel=0.4), height=6, points=[{'priority': priority}])
+    b.block(*at(EDGE + 27, 12.5), 75, 12, 1.6, 30, material='Metal', label='Anteparo do alvo 5', folder=f, bevel=0.3)
+    b.sign('F', 'Vários objetos', ('olhe para o que quer tocar', 'observe trocas e o alvo oculto'), 7480, 7560, 7, f)
+
+
+def station_moving(b):
+    """G: vai e vem a quatro velocidades e um círculo. O curso é curto para a mesma mão acompanhar de ponta a ponta."""
+    f, color = 'Zona 07/Estação G', kit.CATEGORY[7]
+    rail = kit.table('SM_HM_Rail_56x13x98', 56, 13, 98, top=5, leg=4)
+    for index, speed in enumerate((5, 15, 30, 60)):
+        at = b.start(f'Reach.Moving.{speed}', 6440 + index * 140, 7990, 90, color, f)
+        b.mesh(rail, *at(50), label=f'Trilho {speed} cm/s', folder=f)
+        b.touch(f'Touch_G_{speed}', at(50), 98, f, motion=unreal.HMTouchMotion.LINE, motion_size=40.0, motion_speed=float(speed), move_on_begin_play=True)
+        b.floor_text(f'{speed} cm/s', *at(-52), 12, 90, folder=f, color=MUTED)
+    at = b.start('Reach.Moving.Circle', 7000, 7990, 90, color, f)
+    b.mesh(kit.round_stand(24.5, 98), *at(61), label='Mesa do círculo', folder=f)
+    b.touch('Touch_G_Circle', at(61, 16), 98, f, motion=unreal.HMTouchMotion.CIRCLE, motion_size=16.0, motion_speed=15.0, move_on_begin_play=True)
+    b.floor_text('círculo, 15 cm/s', *at(-52), 12, 90, folder=f, color=MUTED)
+    b.sign('G', 'Alvo móvel', ('vai e vem a 5, 15, 30 e 60 cm/s', 'observe a mão seguir o alvo'), 7130, 8050, 7, f)
+
+
+def station_cancel(b):
+    """H: um toque longo para o jogador interromper, um alvo que some e um que foge quando a mão está a caminho."""
+    f, color = 'Zona 07/Estação H', kit.CATEGORY[7]
+    stand = kit.block(26, 26, 98)
+    at = b.start('Reach.Cancel.Hold', 8180, 7500, 90, color, f)
+    b.mesh(stand, *at(52), label='Base do toque longo', folder=f)
+    b.touch('Touch_H_Hold', at(52), 98, f, points=[{'hold_time': 3.0}])
+    b.floor_text('toque de 3 s', *at(-52), 12, 90, folder=f, color=MUTED)
+    at = b.start('Reach.Cancel.Vanish', 8320, 7500, 90, color, f)
+    b.mesh(stand, *at(52), label='Base do que some', folder=f)
+    b.touch('Touch_H_Vanish', at(52), 98, f, surprise=unreal.HMTouchSurprise.VANISH, return_delay=2.0)
+    b.floor_text('some', *at(-52), 12, 90, folder=f, color=MUTED)
+    at = b.start('Reach.Cancel.Flee', 8460, 7500, 90, color, f)
+    b.block(*at(87), 0, 16, 90, 98, material='Concrete', label='Pista de fuga', folder=f)
+    b.touch('Touch_H_Flee', at(52), 98, f, surprise=unreal.HMTouchSurprise.FLEE, return_delay=2.0, flee_offset=V(70, 0, 0), flee_speed=150.0)
+    b.floor_text('foge', *at(-52), 12, 90, folder=f, color=MUTED)
+    b.sign('H', 'Cancelamento', ('interrompa o toque em cada fase', 'observe o braço voltar'), 8580, 7560, 7, f)
+
+
+def station_natural(b):
+    """J: um canto de oficina, com alvos comuns em lugares comuns. Tudo exige aproximação."""
+    f, color = 'Zona 07/Estação J', kit.CATEGORY[7]
+    b.start('Reach.Natural', 8540, 7935, 90, color, f)
+    front = 8178  # face da parede
+    b.block(8540, front + 6, 0, 560, 12, 250, material='Wall', label='Parede', folder=f)
+
+    b.mesh(kit.counter('SM_HM_Counter_95cm', 220, 65, 95), 8400, front - 33, label='Bancada', folder=f)
+    # O corpo do balcão recua 7 cm do tampo.
+    door = front - 33 - 25.5
+    for x in (8391, 8437):
+        b.block(x, door - 1, 14, 44, 2, 66, material='Wood', label='Porta do armário', folder=f, bevel=0.4)
+    b.touch('Touch_J_Cabinet', (8421, door - 2), 60, f, mesh=kit.block(14, 2.5, 3, bevel=0.6), height=3, light=kit.pad(8.5, 0.6), normal=SOUTH, fingers=UP)
+    b.touch('Touch_J_Can', (8360, 8131), 95, f, mesh=kit.can(), height=12.2, light=kit.pad(5.5, 0.6))
+    b.mesh(kit.bottle(), 8338, 8150, 95, label='Garrafa vizinha', folder=f, movable=True)
+    b.mesh(kit.cup(), 8385, 8152, 95, label='Copo vizinho', folder=f, movable=True)
+    # Dois pontos no mesmo objeto. A frente da caixa é a face -X dela, porque os dedos apontam para a parede.
+    b.touch('Touch_J_Box', (8478, 8140), 95, f, mesh=kit.block(20, 30, 20, bevel=0.5), light=kit.block(23, 33, 0.6, bevel=0.0), points=[
+        {'id': 'Top', 'transform': unreal.Transform(location=V(0, 0, 20))},
+        {'id': 'Front', 'transform': unreal.Transform(location=V(-10, 0, 10), rotation=unreal.MathLibrary.make_rot_from_zx(WEST, UP))}])
+
+    b.touch('Touch_J_Switch', (8615, front), 120, f, mesh=kit.block(11, 7.5, 1.4, bevel=0.3), height=1.4, light=kit.block(13, 9.5, 0.6, bevel=0.0), normal=SOUTH, fingers=UP,
+            points=[{'kind': 'Press', 'contact': unreal.HMHandContact.FINGERTIPS, 'use_normal': False}])
+
+    b.mesh(kit.shelf('SM_HM_Shelf_90x35x190', 90, 35, 190, (40, 95, 150)), 8765, front - 18, label='Prateleira', folder=f)
+    b.touch('Touch_J_Shelf', (8765, front - 35.5 + 10), 150, f, mesh=kit.block(12, 12, 6, bevel=0.4), height=6, light=kit.pad(9, 0.6))
+    for z in (40, 95):
+        b.mesh(kit.block(30, 20, 20, bevel=0.5), 8750, front - 18, z, label='Caixa da prateleira', folder=f, movable=True)
+
+    for y in (7825, 7995):
+        b.block(8850, y, 0, 5, 5, 90, material='Metal', label='Poste do corrimão', folder=f, bevel=0.4)
+    b.block(8850, 7910, 90, 6, 180, 5, material='Wood', label='Corrimão', folder=f, bevel=0.8)
+    # Luva 0,7 cm maior que o corrimão: a mão pousa no alto dela, com os dedos ao longo dele.
+    b.touch('Touch_J_Rail', (8850, 7910), 89.3, f, mesh=kit.block(16, 7.4, 6.4, bevel=0.5), height=6.4, light=kit.block(18, 6.8, 6.0, bevel=0.3), points=[{'kind': 'Rest'}])
+
+    b.mesh(kit.table('SM_HM_Table_75cm', 160, 80, 75), 8215, 7900, 0, 90, 'Mesa', f)
+    b.touch('Touch_J_Cup', (8237, 7885), 75, f, mesh=kit.cup(), height=10, light=kit.pad(5.5, 0.6), fingers=WEST)
+    b.mesh(kit.bottle(), 8212, 7862, 75, label='Garrafa da mesa', folder=f, movable=True)
+    b.mesh(kit.ball(6), 8225, 7930, 81, label='Bola da mesa', folder=f, movable=True)
+    b.sign('J', 'Uso comum', ('objetos comuns de uma casa', 'observe se parece uma pessoa'), 8700, 7740, 7, f)
+
+
+def station_obstacles(b):
+    """E: seis alvos com alguma coisa no caminho. O do painel não tem solução; os outros têm uma que não é a mais direta."""
+    f, color = 'Zona 06/Estação E', kit.CATEGORY[6]
+
+    def lane(name, caption, x, y=7040):
+        at = b.start(f'Reach.Obstacle.{name}', x, y, 90, color, f)
+        b.floor_text(caption, *at(-52), 12, 90, folder=f, color=MUTED)
+        return at
+
+    at = lane('Panel', 'painel', 4030)
+    b.block(*at(73), 0, 110, 6, 190, material='Wall', label='Painel', folder=f)
+    b.mesh(kit.post(98), *at(104), label='Haste atrás do painel', folder=f)
+    b.touch('Touch_E_Panel', at(104), 98, f)
+
+    at = lane('Shelf', 'prateleira', 4250)
+    b.mesh(kit.shelf('SM_HM_Shelf_100x50x112', 100, 50, 112, (75, 112)), *at(EDGE + 25), label='Prateleira baixa', folder=f)
+    b.touch('Touch_E_Shelf', at(EDGE + 20), 75, f)
+
+    at = lane('Niche', 'nicho', 4460)
+    b.mesh(kit.niche('SM_HM_Niche_90x35x190', 90, 35, 190, 40, 100, 36, 25), *at(40 + 17.5), label='Nicho', folder=f)
+    b.touch('Touch_E_Niche', at(40 + 25), 118, f, normal=SOUTH, fingers=UP, points=[{'kind': 'Press', 'contact': unreal.HMHandContact.FINGERTIPS, 'use_normal': False}])
+
+    at = lane('Bar', 'barra à direita', 4670)
+    b.mesh(kit.block(26, 26, 98), *at(65), label='Base atrás da barra', folder=f)
+    b.touch('Touch_E_Bar', at(65), 98, f)
+    # Só à direita: de lado a lado, nessa altura, não sobra braço que passe, e a estação viraria outra recusa.
+    for side in (0, 45):
+        b.block(*at(40, side), 0, 5, 5, 102, material='ConcreteDark', label='Montante', folder=f, bevel=0.4)
+    b.block(*at(40, 22.5), 102, 50, 5, 5, accent=6, label='Barra no caminho do braço direito', folder=f, bevel=0.4)
+
+    at = lane('Wall', 'parede ao lado', 4880)
+    b.block(*at(40, EDGE + 5), 0, 10, 120, 190, material='Wall', label='Parede ao lado do cotovelo', folder=f)
+    b.mesh(kit.block(26, 26, 98), *at(55, 22), label='Base junto à parede', folder=f)
+    b.touch('Touch_E_Wall', at(55, 22), 98, f)
+
+    at = lane('Column', 'coluna', 5110, 6960)
+    b.mesh(kit.column(15, 260), *at(130, 25), label='Coluna no caminho do corpo', folder=f)
+    b.mesh(kit.post(98), *at(200), label='Haste atrás da coluna', folder=f)
+    b.touch('Touch_E_Column', at(200), 98, f)
+    b.sign('E', 'Obstáculos', ('algo entre o corpo e o alvo', 'observe desvio e troca de mão'), 3880, 7075, 6, f)
+
+
+def station_approach(b):
+    """I: alvos longe demais para o braço, com o piso livre até eles, e um entre muretas."""
+    f, color = 'Zona 06/Estação I', kit.CATEGORY[6]
+    stand = kit.block(26, 26, 98)
+    at = b.start('Reach.Approach', 3330, 8035, 0, color, f)
+    for distance, angle in ((100, -50), (200, 35)):
+        place = at(distance * math.cos(math.radians(angle)), distance * math.sin(math.radians(angle)))
+        b.mesh(stand, *place, label=f'Base {distance}', folder=f)
+        b.touch(f'Touch_I_{distance}', place, 98, f, fingers=V(1, 0, 0))
+        b.floor_text(f'{distance}', place[0] - 24, place[1], 12, 0, folder=f, color=MUTED)
+    b.block(*at(305), 0, 6, 70, 150, material='Wall', label='Painel do alvo 300', folder=f)
+    b.touch('Touch_I_300', at(302), 115, f, normal=WEST, fingers=UP)
+    b.floor_text('300', *at(276), 12, 0, folder=f, color=MUTED)
+
+    at = b.start('Reach.Approach.Narrow', 4080, 8035, 0, color, f)
+    for side in (-48, 48):
+        b.block(*at(200, side), 0, 160, 20, 90, material='ConcreteDark', label='Mureta', folder=f)
+    b.mesh(stand, *at(260), label='Base entre as muretas', folder=f)
+    b.touch('Touch_I_Narrow', at(260), 98, f, fingers=V(1, 0, 0))
+    b.floor_text('vão de 76 cm', *at(84), 12, 0, folder=f, color=MUTED)
+    b.sign('I', 'Aproximação', ('alvos a 100, 200 e 300 cm', 'observe passos, giro e parada'), 3330, 8183, 6, f)
 
 
 def zone_physics(b):
@@ -587,6 +854,9 @@ def gameplay(b):
 
 async def build(save=True):
     await asyncio.sleep(0)  # fora da transação automática: troca de mapa a cancelaria
+    # Os mundos que os testes criam e desmontam ficam marcados até a coleta; um mapa aberto de verdade sobrevive a ela.
+    unreal.SystemLibrary.collect_garbage()
+    await asyncio.sleep(0.5)
     dirty = [p.get_name() for p in unreal.EditorLoadingAndSavingUtils.get_dirty_map_packages() if p.get_name() != MAP]
     if dirty:
         raise RuntimeError(f'há mapas não salvos: {dirty}')
