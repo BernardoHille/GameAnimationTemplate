@@ -298,7 +298,7 @@ namespace HumanMotion::GameplayTestsPrivate
 		const TArray<FReportedMetric> Metrics = CollectMetrics(Result.Summary);
 		LogMachineLine(Id, Result, Metrics);
 
-		constexpr EHMTestCapability OptionalComponents = EHMTestCapability::Analog | EHMTestCapability::LocomotionProfile | EHMTestCapability::BodyControl;
+		constexpr EHMTestCapability OptionalComponents = EHMTestCapability::Analog | EHMTestCapability::LocomotionProfile | EHMTestCapability::BodyControl | EHMTestCapability::Interaction;
 		if (Result.Execution == EHMExecutionStatus::Unsupported && EnumHasAnyFlags(Definition.Requires, OptionalComponents))
 		{
 			// O personagem original não tem esses componentes, e não os ter não é defeito dele.

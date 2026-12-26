@@ -12,6 +12,7 @@
 class AActor;
 class APawn;
 class APlayerController;
+class FHMInteractionLoad;
 class FHMPerformanceRecorder;
 class FJsonObject;
 class UEnhancedInputLocalPlayerSubsystem;
@@ -20,6 +21,7 @@ class UHMCharacterLocomotionProfile;
 class UHMCharacterTelemetryComponent;
 class UHMDebugDrawComponent;
 class UHMInputProfile;
+class UHMInteractionTestDriver;
 class UHMLocomotionComponent;
 class UInputAction;
 struct FHMButtonBinding;
@@ -27,6 +29,20 @@ struct FInputActionValue;
 enum class EHMHUDMode : uint8;
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FHMTestFinishedSignature, const FHMTestResult&, Result);
+
+/** O que a percepção, a interação e o alcance de todos os personagens fazem durante a medição. */
+UENUM(BlueprintType)
+enum class EHMInteractionLoad : uint8
+{
+	/** Como o personagem os traz. */
+	Unchanged,
+	/** Desligados. O que resta é o custo de tê-los. */
+	None,
+	/** Percepção ligada, sem nenhuma ação. */
+	Idle,
+	/** Cada personagem toca, em ciclo, um alvo só dele. */
+	Reaching
+};
 
 /** Uma configuração do comparativo de desempenho. */
 USTRUCT(BlueprintType)
@@ -57,6 +73,17 @@ struct HUMANMOTIONTESTS_API FHMBenchmarkArm
 	/** Funcionalidades ligadas (bit = valor de EHMLocomotionFeature). -1 = as que o personagem traz. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
 	int32 FeatureMask = -1;
+
+	/**
+	 * Se alguma configuração mudar a interação, em nenhuma delas os personagens correm: andar cancela um toque, e comparar quem corre com
+	 * quem está parado mediria a corrida.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
+	EHMInteractionLoad InteractionLoad = EHMInteractionLoad::Unchanged;
+
+	/** Estilo de alcance, pelo ProfileName. Vazio = o que o personagem traz. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
+	FName ReachStyle;
 };
 
 USTRUCT(BlueprintType)
@@ -85,7 +112,7 @@ struct HUMANMOTIONTESTS_API FHMBenchmarkOptions
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
 	int32 Seed = 1;
 
-	/** Ponto de partida do estímulo (corrida circular contínua). */
+	/** Ponto de partida do estímulo: corrida circular contínua, ou parado quando se mede a interação. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
 	FName StartMarker = TEXT("Circle.Start");
 
@@ -208,6 +235,8 @@ private:
 	bool IsPawnReady(FString& OutReason) const;
 	double GetDistanceFromStart() const;
 	bool PlaceAtStart();
+	/** Leva o personagem, parado, ao marcador de um passo. O ponto de partida passa a ser ele. */
+	void Reposition(const FHMTestStep& Step);
 	void ApplyControlRotation() const;
 	void EnsureTelemetryHost();
 
@@ -231,6 +260,8 @@ private:
 	void BeginPace(const FHMTestStep& Step);
 	void ApplyStep(const FHMTestStep& Step);
 	void ApplyBodyAction(const FHMTestStep& Step);
+	/** Entrega ao personagem o deslocamento curto do passo, a partir de onde ele está. */
+	void BeginMoveTo(const FHMTestStep& Step);
 	/** Guarda os pesos de cada pedido junto com a amostra do mesmo quadro. */
 	void RecordBodyControls(const FHMFrameSample& Sample);
 	void ReleaseBodyControls();
@@ -261,6 +292,7 @@ private:
 	// --- Ambiente ---
 	void OverrideConsoleVariable(const TCHAR* Name, const FString& Value);
 	void SetFrameRateLimit(float MaxFPS);
+	bool IsClockSynthetic() const { return !ActiveOptions.FrameTimes.IsEmpty(); }
 	void DisableThrottling();
 	void RestoreEnvironment();
 
@@ -319,6 +351,10 @@ private:
 	/** Perfil com que o personagem nasceu. */
 	UPROPERTY(Transient)
 	TObjectPtr<UHMCharacterLocomotionProfile> PawnProfile;
+
+	/** Pedidos de toque, alvos e o que se observou deles. Só existe nos testes que exigem Interaction, e dura até o próximo. */
+	UPROPERTY(Transient)
+	TObjectPtr<UHMInteractionTestDriver> InteractionDriver;
 
 	/** Solicitantes dos pedidos de controle corporal, pelo rótulo do pedido. */
 	UPROPERTY(Transient)
@@ -424,6 +460,8 @@ private:
 	bool bMeasuring = false;
 	bool bWritingBenchmark = false;
 	TSharedPtr<FHMPerformanceRecorder> Recorder;
+	/** Só existe se alguma configuração mudar a interação. */
+	TSharedPtr<FHMInteractionLoad> InteractionLoad;
 	FRandomStream ArmRandom;
 	TArray<int32> ArmOrder;
 	/** Posição de cada configuração dentro de cada bloco: [Bloco * NumArms + Arm]. */

@@ -27,9 +27,12 @@
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
+#include "HMInteractionLoad.h"
+#include "HMInteractionTestDriver.h"
 #include "HMPerformanceRecorder.h"
 #include "HMPoseSearchWarmup.h"
 #include "HMRunJournal.h"
+#include "HMSyntheticTimeStep.h"
 #include "HMTestLibrary.h"
 #include "HMTestSettings.h"
 #include "HumanMotionLog.h"
@@ -84,6 +87,9 @@ namespace HumanMotion::TestRunnerPrivate
 	constexpr int32 MaxAttempts = 3;
 	constexpr int32 MaxCrouchAttempts = 3;
 
+	/** A coleta periódica do motor vem 60 s depois da que o executor força. Um teste mais longo que isto a afasta. s. */
+	constexpr double MaxSecondsBeforeCollection = 45.0;
+
 	/**
 	 * Um toque emitido no tick N é avaliado em N+1; só em N+2 a ação volta a ser avaliada solta. Com menos que isso dois
 	 * toques virariam uma única pressão.
@@ -105,6 +111,7 @@ namespace HumanMotion::TestRunnerPrivate
 
 	const TCHAR* const BodyControlEvent = TEXT("BodyControl");
 	const TCHAR* const StepEvent = TEXT("Step");
+	const TCHAR* const RepositionEvent = TEXT("Reposition");
 	/** Fecha o último passo: sem isto as amostras da parada contariam como parte dele. */
 	const TCHAR* const FinishingLabel = TEXT("Finishing");
 	const TCHAR* const ConsoleTag = TEXT("HumanMotionTests");
@@ -246,6 +253,8 @@ namespace HumanMotion::TestRunnerPrivate
 		TArray<int32> ArmPositions;
 		TArray<FHMPerfFrame> Frames;
 		TArray<double> TelemetryCosts;
+		/** Vazio quando o benchmark não muda a interação: o arquivo continua com as colunas de sempre. */
+		TArray<FHMInteractionCosts> InteractionCosts;
 	};
 
 	FString BuildBenchmarkCsv(const FBenchmarkRows& Rows)
@@ -256,18 +265,33 @@ namespace HumanMotion::TestRunnerPrivate
 			return Milliseconds > 0.0 ? FString::Printf(TEXT("%.4f"), Milliseconds) : FString();
 		};
 
+		// Aqui zero é medida; indisponível é negativo.
+		const auto Counter = [](const double Value)
+		{
+			return Value >= 0.0 ? FString::Printf(TEXT(",%.4f"), Value) : FString(TEXT(","));
+		};
+
+		const bool bInteraction = !Rows.InteractionCosts.IsEmpty();
 		FString Csv;
-		Csv.Reserve(96 * (Rows.Frames.Num() + 1));
-		Csv += TEXT("arm,block,order,frame_ms,game_ms,render_ms,rhi_ms,gpu_ms,gc,telemetry_ms\n");
+		Csv.Reserve(128 * (Rows.Frames.Num() + 1));
+		Csv += TEXT("arm,block,order,frame_ms,game_ms,render_ms,rhi_ms,gpu_ms,gc,telemetry_ms");
+		// counter_: contador interno dos componentes, em média por personagem. As outras colunas são do quadro inteiro.
+		Csv += bInteraction ? TEXT(",counter_interaction_ms,counter_reach_ms,counter_perception_ms,counter_perception_queries,counter_busy_share\n") : TEXT("\n");
 		for (int32 Index = 0; Index < Rows.Frames.Num(); ++Index)
 		{
 			const FHMPerfFrame& Frame = Rows.Frames[Index];
 			const double Cost = Rows.TelemetryCosts.IsValidIndex(Index) ? Rows.TelemetryCosts[Index] : -1.0;
 			const FString CostCell = Cost >= 0.0 ? FString::Printf(TEXT("%.4f"), Cost) : FString();
-			Csv += FString::Printf(TEXT("%s,%d,%d,%s,%s,%s,%s,%s,%d,%s\n"),
+			Csv += FString::Printf(TEXT("%s,%d,%d,%s,%s,%s,%s,%s,%d,%s"),
 				*Rows.ArmNames[Frame.Arm], Frame.Block, Rows.ArmPositions[Frame.Block * Rows.ArmNames.Num() + Frame.Arm],
 				*Cell(Frame.Frame), *Cell(Frame.GameThread), *Cell(Frame.RenderThread), *Cell(Frame.RHIThread), *Cell(Frame.GPU),
 				Frame.bGarbageCollected ? 1 : 0, *CostCell);
+			if (bInteraction)
+			{
+				const FHMInteractionCosts Costs = Rows.InteractionCosts.IsValidIndex(Index) ? Rows.InteractionCosts[Index] : FHMInteractionCosts();
+				Csv += Counter(Costs.Interaction) + Counter(Costs.Reach) + Counter(Costs.Perception) + Counter(Costs.Queries) + Counter(Costs.Busy);
+			}
+			Csv += TEXT("\n");
 		}
 		return Csv;
 	}
@@ -341,8 +365,19 @@ bool UHMTestRunnerSubsystem::StartTest(const FName Id, const FHMTestOptions& Opt
 		return false;
 	}
 
+	if (Options.FrameTimes.ContainsByPredicate([](const float Seconds) { return !UHMSyntheticTimeStep::IsValidFrameTime(Seconds); }))
+	{
+		Result.Message = TEXT("Há uma duração de quadro inválida em FrameTimes.");
+		UE_LOG(LogHumanMotionTest, Warning, TEXT("%s"), *Result.Message);
+		return false;
+	}
+
 	Definition = Found;
 	ActiveOptions = Options;
+	if (ActiveOptions.StudyProfile)
+	{
+		ActiveOptions.LocomotionProfile = ActiveOptions.StudyProfile->ProfileName;
+	}
 	bBenchmarkRequested = false;
 	RecordStart(ActiveOptions.Configuration.ToString(), ActiveOptions.RunIndex);
 	BeginPreparing();
@@ -498,7 +533,13 @@ void UHMTestRunnerSubsystem::Tick(const float DeltaTime)
 			Fail(EHMExecutionStatus::Blocked, TEXT("Uma gravação de imagens começou durante o teste e fixou o passo de tempo. Encerre a gravação e repita."));
 			return;
 		}
-		if (PawnLocomotion.IsValid() && !IsLocomotionApplied(*PawnLocomotion, ExpectedProfile, ActiveOptions.FeatureMask))
+		if (IsClockSynthetic() && !UHMSyntheticTimeStep::IsInstalled())
+		{
+			Fail(EHMExecutionStatus::Blocked, TEXT("O relógio sintético foi retirado por outro sistema durante o teste."));
+			return;
+		}
+		const int32 ExpectedMask = InteractionDriver ? InteractionDriver->GetChangedFeatures().Get(ActiveOptions.FeatureMask) : ActiveOptions.FeatureMask;
+		if (PawnLocomotion.IsValid() && !IsLocomotionApplied(*PawnLocomotion, ExpectedProfile, ExpectedMask))
 		{
 			Fail(EHMExecutionStatus::Blocked, TEXT("O perfil ou as funcionalidades de locomoção foram trocados por fora durante o teste."));
 			return;
@@ -567,6 +608,7 @@ void UHMTestRunnerSubsystem::BeginPreparing()
 	StepInput = nullptr;
 	BodyActions.Reset();
 	BodySamples.Reset();
+	InteractionDriver = nullptr;
 
 	Phase = EPhase::Preparing;
 	EnterStage(EPrepareStage::Controller);
@@ -704,6 +746,15 @@ bool UHMTestRunnerSubsystem::CheckRequirements(EHMExecutionStatus& OutStatus, FS
 	if (!bBenchmarkRequested && !Definition->StartOffset.Equals(FTransform::Identity, 0.0))
 	{
 		StartTransform = Definition->StartOffset * StartTransform;
+	}
+	if (!bBenchmarkRequested)
+	{
+		const TArray<FString> Absent = UHMInteractionTestDriver::FindMissing(World, *Definition);
+		if (!Absent.IsEmpty())
+		{
+			OutError = FString::Printf(TEXT("O mapa %s não tem: %s."), *HumanMotion::TestRunnerPrivate::GetMapName(World), *FString::Join(Absent, TEXT(", ")));
+			return false;
+		}
 	}
 
 	TArray<FString> Missing;
@@ -896,6 +947,8 @@ bool UHMTestRunnerSubsystem::PlaceAtStart()
 	{
 		Movement->StopMovementImmediately();
 	}
+	// Sem isto o teste começaria com a torção que o anterior deixou, e o resultado dependeria da ordem.
+	AHMLabDirector::AlignBody(*Subject);
 	for (UHMCharacterTelemetryComponent* Observer : { Telemetry.Get(), PawnTelemetry.Get() })
 	{
 		if (Observer && Observer->GetTelemetryLevel() != EHMTelemetryLevel::Off)
@@ -992,8 +1045,18 @@ bool UHMTestRunnerSubsystem::ConfigurePawn(EHMExecutionStatus& OutStatus, FStrin
 	{
 		Missing.Add(TEXT("controle corporal"));
 	}
+	if (EnumHasAnyFlags(Definition->Requires, EHMTestCapability::Interaction))
+	{
+		InteractionDriver = NewObject<UHMInteractionTestDriver>(this);
+		// O alcance chega à pose pelo mesmo caminho do controle corporal.
+		if (!bActive || !Locomotion->IsFeatureEnabled(EHMLocomotionFeature::BodyControl) || !InteractionDriver->Attach(*Pawn, *SkeletonProfile))
+		{
+			Missing.Add(TEXT("percepção, alcance e interação"));
+		}
+	}
 	if (!Missing.IsEmpty())
 	{
+		InteractionDriver = nullptr;
 		OutStatus = EHMExecutionStatus::Unsupported;
 		OutError = FString::Printf(TEXT("O personagem, nesta configuração, não oferece: %s."), *FString::Join(Missing, TEXT(", ")));
 		return false;
@@ -1015,6 +1078,10 @@ bool UHMTestRunnerSubsystem::ApplyLocomotion(UHMLocomotionComponent* Locomotion,
 	if (Profile.IsNone())
 	{
 		Locomotion->SetProfile(PawnProfile);
+	}
+	else if (ActiveOptions.StudyProfile && ActiveOptions.StudyProfile->ProfileName == Profile)
+	{
+		Locomotion->SetProfile(ActiveOptions.StudyProfile);
 	}
 	else if (!Locomotion->SetProfileByName(Profile))
 	{
@@ -1117,7 +1184,19 @@ void UHMTestRunnerSubsystem::BeginSettling()
 	{
 		GEngine->ForceGarbageCollection(true);
 	}
-	SetFrameRateLimit(ActiveOptions.MaxFPS);
+	if (Definition->GetDuration() > MaxSecondsBeforeCollection)
+	{
+		OverrideConsoleVariable(TEXT("gc.TimeBetweenPurgingPendingKillObjects"), FString::SanitizeFloat(2.0 * Definition->GetDuration() + MaxSecondsBeforeCollection));
+	}
+	if (!IsClockSynthetic())
+	{
+		SetFrameRateLimit(ActiveOptions.MaxFPS);
+	}
+	else if (!UHMSyntheticTimeStep::Install(ActiveOptions.FrameTimes))
+	{
+		Fail(EHMExecutionStatus::Blocked, TEXT("O motor já está sob outro relógio: o sintético não pôde ser instalado."));
+		return;
+	}
 	if (ActiveOptions.TelemetryLevel != EHMTelemetryLevel::Off)
 	{
 		EnsureTelemetryHost();
@@ -1168,12 +1247,17 @@ void UHMTestRunnerSubsystem::BeginRunning()
 		Telemetry->StartSession(Definition->Id);
 		Telemetry->AddMetadata(TEXT("testConfiguration"), ActiveOptions.Configuration.ToString());
 		Telemetry->AddMetadata(TEXT("testRunIndex"), FString::FromInt(ActiveOptions.RunIndex));
+		Telemetry->AddMetadata(TEXT("testClock"), IsClockSynthetic() ? TEXT("synthetic") : TEXT("real"));
 		Telemetry->AddMetadata(TEXT("testMaxFps"), FString::SanitizeFloat(ActiveOptions.MaxFPS));
 		Telemetry->AddMetadata(TEXT("testStartMarker"), Definition->StartMarker.ToString());
 		Telemetry->AddMetadata(TEXT("testStrafe"), Definition->bStrafe ? TEXT("true") : TEXT("false"));
 		if (PawnBodyControl.IsValid() && EnumHasAnyFlags(Definition->Requires, EHMTestCapability::BodyControl))
 		{
 			BodySampleHandle = Telemetry->OnSample.AddUObject(this, &UHMTestRunnerSubsystem::RecordBodyControls);
+		}
+		if (InteractionDriver)
+		{
+			InteractionDriver->BeginSession(*Telemetry, *Definition);
 		}
 	}
 	DeclaredInput = MakeDeclaredInput();
@@ -1200,6 +1284,10 @@ void UHMTestRunnerSubsystem::TickRunning(const float DeltaTime)
 		// Percurso cumprido: a duração passa a ser a que ele levou.
 		StepPaces[StepIndex].Duration = StepTime;
 	}
+	if (InteractionDriver && InteractionDriver->IsStepOver())
+	{
+		StepPaces[StepIndex].Duration = FMath::Min(StepPaces[StepIndex].Duration, StepTime);
+	}
 	// O excedente de um passo pertence ao seguinte; sem isto a duração do teste dependeria da taxa de quadros.
 	double Remaining = DeltaTime;
 	for (;;)
@@ -1223,6 +1311,10 @@ void UHMTestRunnerSubsystem::TickRunning(const float DeltaTime)
 		BeginStep(StepIndex + 1);
 	}
 	ApplyStep(Definition->Steps[StepIndex]);
+	if (InteractionDriver)
+	{
+		InteractionDriver->Tick(StepTime);
+	}
 }
 
 void UHMTestRunnerSubsystem::BeginStep(const int32 Index)
@@ -1237,6 +1329,14 @@ void UHMTestRunnerSubsystem::BeginStep(const int32 Index)
 	const FHMTestStep& Step = Definition->Steps[Index];
 	const FString Label = Step.Label.ToString();
 	AddEvent(StepEvent, Label);
+	if (!Step.Marker.IsNone())
+	{
+		Reposition(Step);
+	}
+	if (InteractionDriver)
+	{
+		InteractionDriver->BeginStep(Step, StartTransform);
+	}
 
 	if (!Step.Profile.IsNone())
 	{
@@ -1252,6 +1352,10 @@ void UHMTestRunnerSubsystem::BeginStep(const int32 Index)
 	}
 	BeginPace(Step);
 	ApplyBodyAction(Step);
+	if (Step.bMoveTo)
+	{
+		BeginMoveTo(Step);
+	}
 
 	const bool bHadMove = !PreviousMove.IsNearlyZero();
 	const bool bHasMove = !Step.Move.IsNearlyZero();
@@ -1278,6 +1382,29 @@ void UHMTestRunnerSubsystem::BeginStep(const int32 Index)
 	if (Step.bTraverse && !(Step.bJump && JumpAction == TraverseAction))
 	{
 		Tap(TraverseAction);
+	}
+}
+
+void UHMTestRunnerSubsystem::Reposition(const FHMTestStep& Step)
+{
+	using namespace HumanMotion::TestRunnerPrivate;
+
+	const AHMLabMarker* Marker = AHMLabMarker::Find(GetWorld(), Step.Marker);
+	if (!Marker)
+	{
+		Result.Anomalies.Add(FString::Printf(TEXT("O marcador %s do passo %s deixou de existir."), *Step.Marker.ToString(), *Step.Label.ToString()));
+		return;
+	}
+	if (InteractionDriver)
+	{
+		InteractionDriver->PrepareReposition(Step.Label);
+	}
+	StartTransform = Step.MarkerOffset * FTransform(FRotator(0.0, Marker->GetActorRotation().Yaw, 0.0), Marker->GetActorLocation());
+	// Antes do teleporte: é este evento que o declara para a verificação da coleta.
+	AddEvent(RepositionEvent, Step.Marker.ToString());
+	if (!PlaceAtStart())
+	{
+		Result.Anomalies.Add(FString::Printf(TEXT("O personagem não coube no marcador %s, no passo %s."), *Step.Marker.ToString(), *Step.Label.ToString()));
 	}
 }
 
@@ -1424,6 +1551,20 @@ void UHMTestRunnerSubsystem::ReleaseBodyControls()
 	BodyHandles.Reset();
 }
 
+void UHMTestRunnerSubsystem::BeginMoveTo(const FHMTestStep& Step)
+{
+	const AActor* Actor = Pawn.Get();
+	UHMLocomotionComponent* Locomotion = PawnLocomotion.Get();
+	FHMPreciseMoveRequest Request;
+	const double Yaw = Actor->GetActorRotation().Yaw;
+	Request.Location = FVector2D(Actor->GetActorLocation()) + Step.MoveOffset.GetRotated(Yaw);
+	Request.Yaw = FRotator::NormalizeAxis(Yaw + Step.MoveYaw);
+	if (!Locomotion || !Locomotion->MoveTo(Request))
+	{
+		Result.Anomalies.Add(FString::Printf(TEXT("O deslocamento preciso do passo %s foi recusado."), *Step.Label.ToString()));
+	}
+}
+
 void UHMTestRunnerSubsystem::ApplyStep(const FHMTestStep& Step)
 {
 	using namespace HumanMotion::TestRunnerPrivate;
@@ -1558,6 +1699,11 @@ void UHMTestRunnerSubsystem::Finish()
 	{
 		return;
 	}
+	if (InteractionDriver)
+	{
+		InteractionDriver->EndSession();
+		Result.Anomalies.Append(InteractionDriver->GetAnomalies());
+	}
 
 	Result.Summary = Telemetry->EndSession(true);
 	const TConstArrayView<FHMFrameSample> Samples = Telemetry->GetSamples();
@@ -1570,7 +1716,7 @@ void UHMTestRunnerSubsystem::Finish()
 	}
 
 	const FHMTestObservation Observation{ Result.Summary, Samples, Events, *DeclaredInput, InputProfile, StepPaces,
-		Telemetry->GetProceduralSamples(), BodySamples, BodyActions };
+		Telemetry->GetProceduralSamples(), BodySamples, BodyActions, InteractionDriver ? &InteractionDriver->GetObservation() : nullptr };
 	TArray<FString> FunctionalFailures;
 	TArray<FString> QualityFailures;
 	TArray<FString> Skipped;
@@ -1656,6 +1802,11 @@ bool UHMTestRunnerSubsystem::HandleHitch()
 {
 	using namespace HumanMotion::TestRunnerPrivate;
 
+	if (IsClockSynthetic())
+	{
+		// Um quadro longo aqui foi pedido.
+		return false;
+	}
 	const TConstArrayView<FHMFrameSample> Samples = Telemetry->GetSamples();
 	const FHMFrameSample* Hitch = Samples.IsEmpty() ? nullptr : Samples.FindByPredicate([&Samples](const FHMFrameSample& Sample)
 	{
@@ -1715,7 +1866,7 @@ void UHMTestRunnerSubsystem::CollectAnomalies(const TConstArrayView<FHMFrameSamp
 	double WorstSeconds = 0.0;
 	for (const FHMFrameSample& Sample : Samples)
 	{
-		if (Sample.RealDeltaTime > HumanMotion::TestRunnerPrivate::HitchSeconds)
+		if (!IsClockSynthetic() && Sample.RealDeltaTime > HumanMotion::TestRunnerPrivate::HitchSeconds)
 		{
 			++NumHitches;
 			WorstSeconds = FMath::Max(WorstSeconds, Sample.RealDeltaTime);
@@ -1778,6 +1929,10 @@ void UHMTestRunnerSubsystem::Conclude(const EHMExecutionStatus Status, const FSt
 void UHMTestRunnerSubsystem::ReleaseRun()
 {
 	ReleaseInput();
+	if (InteractionDriver)
+	{
+		InteractionDriver->Release();
+	}
 	ReleaseBodyControls();
 	if (Telemetry)
 	{
@@ -1848,6 +2003,12 @@ void UHMTestRunnerSubsystem::WriteResult()
 		{
 			Input->SetStringField(TEXT("locomotionProfile"), Step.Profile.ToString());
 		}
+		if (Step.bMoveTo)
+		{
+			Input->SetNumberField(TEXT("moveToX"), Step.MoveOffset.X);
+			Input->SetNumberField(TEXT("moveToY"), Step.MoveOffset.Y);
+			Input->SetNumberField(TEXT("moveToYaw"), Step.MoveYaw);
+		}
 		if (Step.BodyAction != EHMBodyTestAction::None)
 		{
 			const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
@@ -1871,6 +2032,27 @@ void UHMTestRunnerSubsystem::WriteResult()
 			}
 			Input->SetObjectField(TEXT("bodyControl"), Body);
 		}
+		if (!Step.Marker.IsNone())
+		{
+			Input->SetStringField(TEXT("marker"), Step.Marker.ToString());
+			Input->SetNumberField(TEXT("markerX"), Step.MarkerOffset.GetLocation().X);
+			Input->SetNumberField(TEXT("markerY"), Step.MarkerOffset.GetLocation().Y);
+			Input->SetNumberField(TEXT("markerZ"), Step.MarkerOffset.GetLocation().Z);
+			Input->SetNumberField(TEXT("markerYaw"), Step.MarkerOffset.Rotator().Yaw);
+		}
+		if (Step.Until != EHMStepEnd::Duration)
+		{
+			Input->SetStringField(TEXT("until"), Step.Until == EHMStepEnd::InteractionState ? NameOf(Step.UntilState) : NameOf(Step.Until));
+		}
+		if (!Step.Interaction.IsEmpty())
+		{
+			TArray<TSharedPtr<FJsonValue>> Actions;
+			for (const FHMInteractionTestStep& Action : Step.Interaction)
+			{
+				Actions.Add(MakeShared<FJsonValueObject>(UHMInteractionTestDriver::Describe(Action)));
+			}
+			Input->SetArrayField(TEXT("interaction"), MoveTemp(Actions));
+		}
 		Inputs.Add(MakeShared<FJsonValueObject>(Input));
 	}
 	Root->SetArrayField(TEXT("inputs"), MoveTemp(Inputs));
@@ -1881,7 +2063,27 @@ void UHMTestRunnerSubsystem::WriteResult()
 	Root->SetNumberField(TEXT("runIndex"), ActiveOptions.RunIndex);
 	Root->SetField(TEXT("pawnClass"), TextOrNull(CurrentPawnClass ? CurrentPawnClass->GetPathName() : FString()));
 	Root->SetStringField(TEXT("telemetryLevel"), NameOf(ActiveOptions.TelemetryLevel));
-	Root->SetNumberField(TEXT("maxFps"), ActiveOptions.MaxFPS);
+	if (IsClockSynthetic())
+	{
+		double Cycle = 0.0;
+		float Longest = 0.0f;
+		for (const float Seconds : ActiveOptions.FrameTimes)
+		{
+			Cycle += Seconds;
+			Longest = FMath::Max(Longest, Seconds);
+		}
+		// Sem maxFps: quem compara resultados não pode confundir este com um em tempo real.
+		const TSharedRef<FJsonObject> Clock = MakeShared<FJsonObject>();
+		Clock->SetStringField(TEXT("kind"), TEXT("synthetic"));
+		Clock->SetNumberField(TEXT("framesPerSecond"), ActiveOptions.FrameTimes.Num() / Cycle);
+		Clock->SetNumberField(TEXT("longestFrame"), Longest);
+		Clock->SetNumberField(TEXT("patternLength"), ActiveOptions.FrameTimes.Num());
+		Root->SetObjectField(TEXT("clock"), Clock);
+	}
+	else
+	{
+		Root->SetNumberField(TEXT("maxFps"), ActiveOptions.MaxFPS);
+	}
 	Root->SetBoolField(TEXT("strafe"), Definition->bStrafe);
 	WriteLocomotion(AppliedLocomotion, *Root);
 	if (AppliedLocomotion.bPresent && DeclaredInput)
@@ -1921,6 +2123,10 @@ void UHMTestRunnerSubsystem::WriteResult()
 			Actions.Add(MakeShared<FJsonValueObject>(Item));
 		}
 		Root->SetArrayField(TEXT("bodyActions"), MoveTemp(Actions));
+	}
+	if (InteractionDriver)
+	{
+		InteractionDriver->WriteEvidence(*Root, Result.Summary.OutputDirectory);
 	}
 
 	Root->SetStringField(TEXT("execution"), NameOf(Result.Execution));
@@ -2178,6 +2384,7 @@ void UHMTestRunnerSubsystem::RestoreEnvironment()
 	}
 	SavedConsoleVariables.Reset();
 
+	UHMSyntheticTimeStep::Uninstall();
 	if (SavedFrameRateRange.IsSet() && GEngine)
 	{
 		GEngine->SmoothedFrameRateRange = SavedFrameRateRange.GetValue();
@@ -2245,6 +2452,12 @@ void UHMTestRunnerSubsystem::BeginBenchmark()
 	TelemetryCosts.Reserve(ExpectedFrames);
 	GEngine->AddPerformanceDataConsumer(Recorder);
 
+	const bool bInteraction = ActiveBenchmark.Arms.ContainsByPredicate([](const FHMBenchmarkArm& Arm)
+	{
+		return Arm.InteractionLoad != EHMInteractionLoad::Unchanged || !Arm.ReachStyle.IsNone();
+	});
+	InteractionLoad = bInteraction ? MakeShared<FHMInteractionLoad>() : TSharedPtr<FHMInteractionLoad>();
+
 	Phase = EPhase::Benchmarking;
 	PhaseTime = 0.0;
 	ArmRandom.Initialize(ActiveBenchmark.Seed);
@@ -2294,7 +2507,7 @@ void UHMTestRunnerSubsystem::ApplyArm()
 	{
 		return Other.LocomotionProfile != ActiveBenchmark.Arms[0].LocomotionProfile || Other.FeatureMask != ActiveBenchmark.Arms[0].FeatureMask;
 	});
-	if (bMixedLocomotion)
+	if (bMixedLocomotion || InteractionLoad)
 	{
 		ArmSettle = ActiveBenchmark.RespawnSettleSeconds;
 	}
@@ -2311,7 +2524,8 @@ void UHMTestRunnerSubsystem::ApplyArm()
 		WaitStart = FPlatformTime::Seconds();
 		return;
 	}
-	if (GetDistanceFromStart() > MaxCircleDrift)
+	// Quem toca começa sempre do mesmo lugar: sem isto, só o primeiro bloco teria a aproximação e o planejamento dela.
+	if (GetDistanceFromStart() > MaxCircleDrift || Arm.InteractionLoad == EHMInteractionLoad::Reaching)
 	{
 		if (!PlaceAtStart() || !PlaceCopies())
 		{
@@ -2447,7 +2661,10 @@ void UHMTestRunnerSubsystem::DriveCopies() const
 			{
 				CopyController->SetControlRotation(Rotation);
 			}
-			Copy->AddMovementInput(Direction);
+			if (!InteractionLoad)
+			{
+				Copy->AddMovementInput(Direction);
+			}
 		}
 	}
 }
@@ -2491,6 +2708,19 @@ bool UHMTestRunnerSubsystem::ConfigureArm(const FHMBenchmarkArm& Arm)
 		if (UHMDebugDrawComponent* CopyDraw = Copy->FindComponentByClass<UHMDebugDrawComponent>())
 		{
 			CopyDraw->SetDrawEnabled(false);
+		}
+	}
+	if (InteractionLoad)
+	{
+		TArray<APawn*> Subjects = { Pawn.Get() };
+		Subjects.Append(Copies);
+		// Os múltiplos da razão áurea se espalham por igual entre 0 e 1, com qualquer número de blocos.
+		const double CyclePhase = FMath::Frac((BlockIndex + 1) * UE_DOUBLE_GOLDEN_RATIO);
+		FString Error;
+		if (!InteractionLoad->Apply(*GetWorld(), Subjects, StartTransform, Arm, ArmOrder[OrderIndex], CyclePhase, Error))
+		{
+			AbortBenchmark(EHMExecutionStatus::Blocked, FString::Printf(TEXT("Configuração %s: %s."), *Arm.Name.ToString(), *Error));
+			return false;
 		}
 	}
 	if (!bLocomotionApplied)
@@ -2565,6 +2795,10 @@ bool UHMTestRunnerSubsystem::IsArmApplied(const FHMBenchmarkArm& Arm) const
 	{
 		return false;
 	}
+	if (InteractionLoad && !InteractionLoad->IsApplied())
+	{
+		return false;
+	}
 	for (const APawn* Copy : Copies)
 	{
 		const UHMLocomotionComponent* Locomotion = IsValid(Copy) ? Copy->FindComponentByClass<UHMLocomotionComponent>() : nullptr;
@@ -2632,10 +2866,30 @@ void UHMTestRunnerSubsystem::TickBenchmark(const float DeltaTime)
 		}
 	}
 
-	// Corrida circular: velocidade e curvatura constantes, para que a carga não dependa do instante medido.
-	ControlYaw = FRotator::NormalizeAxis(ControlYaw + CircleYawRate * DeltaTime);
-	ApplyControlRotation();
-	Hold(InputProfile->MoveAction, FInputActionValue(FVector2D(0.0, 1.0)));
+	bool bLoadReady = true;
+	if (InteractionLoad)
+	{
+		// Antes de Advance, que lê os contadores deste quadro.
+		if (bMeasuring)
+		{
+			InteractionLoad->RecordFrame(Recorder->GetFrames().Num());
+		}
+		FString Error;
+		bLoadReady = InteractionLoad->Advance(DeltaTime, Error);
+		if (!Error.IsEmpty())
+		{
+			AbortBenchmark(EHMExecutionStatus::Blocked, FString::Printf(TEXT("Configuração %s: %s."), *Arm.Name.ToString(), *Error));
+			return;
+		}
+		ApplyControlRotation();
+	}
+	else
+	{
+		// Corrida circular: velocidade e curvatura constantes, para que a carga não dependa do instante medido.
+		ControlYaw = FRotator::NormalizeAxis(ControlYaw + CircleYawRate * DeltaTime);
+		ApplyControlRotation();
+		Hold(InputProfile->MoveAction, FInputActionValue(FVector2D(0.0, 1.0)));
+	}
 	DriveCopies();
 
 	const bool bApplied = IsArmApplied(Arm);
@@ -2684,7 +2938,7 @@ void UHMTestRunnerSubsystem::TickBenchmark(const float DeltaTime)
 		ArmFrames = 0;
 		return;
 	}
-	if (ArmSettle > 0.0 || ArmFrames++ < ActiveBenchmark.SettleFrames)
+	if (!bLoadReady || ArmSettle > 0.0 || ArmFrames++ < ActiveBenchmark.SettleFrames)
 	{
 		return;
 	}
@@ -2761,6 +3015,10 @@ FString UHMTestRunnerSubsystem::BuildBenchmarkInfo() const
 		Item->SetBoolField(TEXT("debugDraw"), Applied.bDebugDraw);
 		Item->SetBoolField(TEXT("hud"), Applied.bHUD);
 		WriteLocomotion(Applied.Locomotion, *Item);
+		if (InteractionLoad)
+		{
+			InteractionLoad->WriteArm(Index, Recorder->GetFrames(), *Item);
+		}
 		Arms.Add(MakeShared<FJsonValueObject>(Item));
 	}
 	Root->SetArrayField(TEXT("arms"), MoveTemp(Arms));
@@ -2815,6 +3073,10 @@ void UHMTestRunnerSubsystem::FinishBenchmark()
 	Rows.ArmPositions = ArmPositions;
 	Rows.Frames = Recorder->GetFrames();
 	Rows.TelemetryCosts = MoveTemp(TelemetryCosts);
+	if (InteractionLoad)
+	{
+		Rows.InteractionCosts = InteractionLoad->GetFrames();
+	}
 
 	FString FileName = FPaths::MakeValidFileName(ActiveBenchmark.Name, TEXT('_'));
 	if (FileName.IsEmpty())
@@ -2930,6 +3192,12 @@ void UHMTestRunnerSubsystem::EndBenchmark()
 	}
 	SavedHUDMode.Reset();
 
+	if (InteractionLoad)
+	{
+		// Enquanto as cópias existem: os alvos saem junto com elas.
+		InteractionLoad->End();
+		InteractionLoad.Reset();
+	}
 	DestroyCopies();
 
 	// Sem isto o próximo teste, que usa "o personagem atual", mediria o da configuração sorteada por último.

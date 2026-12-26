@@ -33,6 +33,28 @@ struct HUMANMOTIONTESTS_API FHMOriginalReference
 	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Reference")
 	float FootPenetrationP95 = -1.0f;
 
+	/** Arrasto por apoio só nas janelas de mudança (viradas, paradas, deslocamentos curtos), dos dois pés juntos. cm. Negativo = não medido. */
+	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Reference")
+	float WindowDragMean = -1.0f;
+
+	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Reference")
+	float WindowDragP95 = -1.0f;
+
+	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Reference")
+	float WindowDragMax = -1.0f;
+
+	/** Parte do arrasto das janelas feita com a sola rente ao chão. O resto é passo curto, com o pé erguido. cm. Negativo = não medido. */
+	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Reference")
+	float WindowScrapeP95 = -1.0f;
+
+	/** Quanto falta para o corpo se alinhar à câmera depois de parar. graus. Negativo = não medido. */
+	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Reference")
+	float RestYawError = -1.0f;
+
+	/** Pior erro de posição dos deslocamentos precisos. cm. O personagem original não os tem: fica sempre negativo. */
+	UPROPERTY(Config, EditAnywhere, BlueprintReadOnly, Category = "Reference")
+	float MoveToError = -1.0f;
+
 	/** Valor da medida, pelo nome da propriedade. Vazio se a medida não existe ou não foi feita. */
 	TOptional<double> Find(FName Metric) const;
 };

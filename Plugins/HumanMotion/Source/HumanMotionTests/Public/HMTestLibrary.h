@@ -7,7 +7,7 @@
 
 class UHMInputProfile;
 
-/** As definições HM_001 a HM_050. */
+/** As definições HM_001 a HM_119. */
 class HUMANMOTIONTESTS_API FHMTestLibrary
 {
 public:
@@ -56,7 +56,7 @@ namespace HumanMotion::Checks
 	FCheck FootPenetrationP95(double MaxDepth);
 }
 
-/** Peças com que HMTestLibrary.cpp e HMTestLibraryPhase2.cpp montam as definições. Não são para uso fora deles. */
+/** Peças com que os HMTestLibrary*.cpp montam as definições. Não são para uso fora deles. */
 namespace HumanMotion::TestLibraryPrivate
 {
 	using FCheck = FHMTestDefinition::FCheck;
@@ -72,6 +72,8 @@ namespace HumanMotion::TestLibraryPrivate
 
 	// --- Resultados ---
 	FHMCheckResult MakeCheck(const FString& Name, bool bFunctional, const FString& Expected);
+	/** Metric é o nome da propriedade em FHMOriginalReference. Uma medida sem referência ali nunca vira KnownLimitation. */
+	FHMCheckResult MakeQualityCheck(const FString& Name, FName Metric, const FString& Expected);
 	FHMCheckResult Decide(FHMCheckResult Out, bool bPassed, const FString& Observed);
 	FHMCheckResult Skip(FHMCheckResult Out, const FString& Reason);
 	FHMCheckResult SkipStep(const FHMCheckResult& Out, FName Step);
@@ -95,12 +97,14 @@ namespace HumanMotion::TestLibraryPrivate
 
 	// --- Construção das definições ---
 	TFunction<float(const UHMInputProfile&)> ForwardSpeed(EGait Gait);
+	EHMTestCapability CapabilityOf(EGait Gait);
 	FHMTestStep Wait(const TCHAR* Label, float Duration, bool bCrouch = false);
 	/** Solta a direção sem mexer na marcha: quem anda com o modo andar ligado para com ele ligado. */
 	FHMTestStep StopFrom(const TCHAR* Label, float Duration, EGait Gait);
 	/** Direção em graus em relação ao controle: 0 = frente, 90 = direita, 180 = trás. */
 	FHMTestStep Move(const TCHAR* Label, float Duration, double Heading = 0.0, EGait Gait = EGait::Run);
 	FHMTestStep MoveTurning(const TCHAR* Label, float Duration, float ControlYawRate);
+	FHMTestStep WithJump(FHMTestStep Out);
 	FHMTestDefinition Define(const TCHAR* Id, const TCHAR* Title, const TCHAR* Marker, bool bStrafe, const TCHAR* Description, const TCHAR* Expected);
 	/**
 	 * Integridade e qualidade, comuns a todos os testes. O deslocamento por apoio fica de fora quando o personagem passa o
@@ -112,4 +116,26 @@ namespace HumanMotion::TestLibraryPrivate
 	void AddLocomotionPhase2Tests(TArray<FHMTestDefinition>& Tests);
 	/** HM_046 a HM_048. */
 	void AddBodyControlTests(TArray<FHMTestDefinition>& Tests);
+	/** HM_051 a HM_086. */
+	void AddLocomotionPhase21Tests(TArray<FHMTestDefinition>& Tests);
+	/** HM_087 a HM_119. */
+	void AddInteractionTests(TArray<FHMTestDefinition>& Tests);
+}
+
+/** Peças de HMTestLibraryPhase2.cpp que servem também a HMTestLibraryPhase21.cpp. */
+namespace HumanMotion::TestLibraryPhase2Private
+{
+	using FCheck = FHMTestDefinition::FCheck;
+
+	/** Mediana da velocidade no décimo final do passo entre duas frações da velocidade de referência. */
+	FCheck EndsAtSpeed(FName Step, TFunction<float(const UHMInputProfile&)> Reference, double MinFraction, double MaxFraction);
+	FCheck KeepsMoving(FName From, FName To, double MinSpeed);
+	/** Direção da velocidade no quarto final do passo. */
+	FCheck EndsHeading(FName Step, double ExpectedDegrees, double ToleranceDegrees);
+	FCheck HoldsPosition(FName Step, double After, double MaxDrift);
+	/** Altura em relação ao começo do teste. */
+	FCheck RestsAtHeight(FName Step, double Min, double Max);
+	FCheck PelvisMovesSmoothly(FName Step, double MaxVerticalSpeed);
+	FHMTestStep WithInput(FHMTestStep Out, double From, double To);
+	FHMTestStep WithTurn(FHMTestStep Out, float ControlYawRate);
 }

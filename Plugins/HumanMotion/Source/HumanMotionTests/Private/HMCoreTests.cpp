@@ -2009,6 +2009,12 @@ bool FHMCoreLibraryReferenceTest::RunTest(const FString& Parameters)
 	Reference.FootSlideP95 = 12.5f;
 	Reference.StancePathMedian = 1.5f;
 	Reference.FootPenetrationP95 = 0.5f;
+	Reference.WindowDragMean = 1.0f;
+	Reference.WindowDragP95 = 2.0f;
+	Reference.WindowDragMax = 3.0f;
+	Reference.WindowScrapeP95 = 3.5f;
+	Reference.RestYawError = 4.0f;
+	Reference.MoveToError = 5.0f;
 	TestEqual(TEXT("Deslizamento"), Reference.Find(TEXT("FootSlideP95")).Get(-1.0), 12.5);
 	TestEqual(TEXT("Deslocamento por apoio"), Reference.Find(TEXT("StancePathMedian")).Get(-1.0), 1.5);
 	TestEqual(TEXT("Penetração"), Reference.Find(TEXT("FootPenetrationP95")).Get(-1.0), 0.5);
@@ -2019,17 +2025,19 @@ bool FHMCoreLibraryReferenceTest::RunTest(const FString& Parameters)
 	const FHMSessionSummary Summary;
 	const FHMTestObservation Observation{ Summary, {}, {}, *GetDefault<UHMInputProfile>() };
 	const TArray<FHMTestDefinition>& Tests = FHMTestLibrary::GetAll();
-	constexpr int32 NumTests = 50;
+	constexpr int32 NumTests = 119;
 	TestEqual(TEXT("Testes definidos"), Tests.Num(), NumTests);
 	TSet<FName> Ids;
 	for (const FHMTestDefinition& Test : Tests)
 	{
 		Ids.Add(Test.Id);
+		// O original não interage: não há medida dele com que comparar, e um limite excedido é sempre preocupação de qualidade.
+		const bool bNoOriginal = EnumHasAnyFlags(Test.Requires, EHMTestCapability::Interaction);
 		for (const FHMTestDefinition::FCheck& Check : Test.Checks)
 		{
 			const FHMCheckResult Outcome = Check(Observation);
 			TestTrue(FString::Printf(TEXT("%s, %s: medida declarada só nas verificações de qualidade"), *Test.Id.ToString(), *Outcome.Name),
-				Outcome.bFunctional == Outcome.Metric.IsNone() && (Outcome.bFunctional || Reference.Find(Outcome.Metric).IsSet()));
+				Outcome.bFunctional == Outcome.Metric.IsNone() && (Outcome.bFunctional || bNoOriginal || Reference.Find(Outcome.Metric).IsSet()));
 		}
 	}
 	TestEqual(TEXT("Identificadores únicos"), Ids.Num(), Tests.Num());

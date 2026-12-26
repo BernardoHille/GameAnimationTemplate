@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "BodyControl/HMBodyControlTypes.h"
+#include "HMInteractionTestTypes.h"
 #include "Telemetry/HMTelemetryTypes.h"
 #include "HMTestTypes.generated.h"
 
@@ -98,6 +99,21 @@ struct HUMANMOTIONTESTS_API FHMTestStep
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
 	FVector2D InputScale = FVector2D(1.0, 1.0);
 
+	/**
+	 * Leva o personagem a um ponto perto dele pelo deslocamento preciso do UHMLocomotionComponent, em vez de por Move. O passo dura
+	 * sempre Duration: quem chega antes espera parado.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	bool bMoveTo = false;
+
+	/** Com bMoveTo: do lugar em que o personagem está no início do passo ao destino. X = frente do corpo, Y = direita. cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	FVector2D MoveOffset = FVector2D::ZeroVector;
+
+	/** Com bMoveTo: orientação final, relativa à do início do passo. graus, positivo = direita. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	float MoveYaw = 0.0f;
+
 	/** Troca de perfil de locomoção no início do passo. Vazio = manter. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
 	FName Profile;
@@ -107,6 +123,24 @@ struct HUMANMOTIONTESTS_API FHMTestStep
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
 	FHMBodyControlRequest Body;
+
+	/** Reposiciona o personagem neste marcador, parado, no início do passo. Vazio = fica onde está. O teleporte é declarado na sessão. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	FName Marker;
+
+	/** Com Marker: ajuste no referencial dele. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	FTransform MarkerOffset = FTransform::Identity;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	TArray<FHMInteractionTestStep> Interaction;
+
+	/** O passo pode terminar antes de Duration, nunca depois, e sempre com ao menos uma amostra. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	EHMStepEnd Until = EHMStepEnd::Duration;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	EHMInteractionState UntilState = EHMInteractionState::Idle;
 };
 
 /** Resultado de uma verificação. */
@@ -197,6 +231,8 @@ struct FHMTestObservation
 	TConstArrayView<FHMProceduralSample> Procedural;
 	TConstArrayView<FHMBodyControlSample> BodyControls;
 	TConstArrayView<FHMBodyActionRecord> BodyActions;
+	/** Nulo nos testes que não interagem. */
+	const FHMInteractionObservation* Interaction = nullptr;
 
 	/** Intervalo do passo na sessão: do início dele ao início do seguinte. Falso se ele não aconteceu. */
 	bool FindStep(FName Label, double& OutStart, double& OutEnd) const;
@@ -205,7 +241,7 @@ struct FHMTestObservation
 };
 
 /** Requisitos de entrada de um teste, para distinguir "não suportado" de "falhou". */
-enum class EHMTestCapability : uint8
+enum class EHMTestCapability : uint16
 {
 	None = 0,
 	Walk = 1 << 0,
@@ -218,7 +254,9 @@ enum class EHMTestCapability : uint8
 	/** Um UHMLocomotionComponent com um perfil que atue, ou com os perfis que os passos pedem. */
 	LocomotionProfile = 1 << 6,
 	/** Um UHMBodyControlComponent cujos pedidos cheguem à pose. */
-	BodyControl = 1 << 7
+	BodyControl = 1 << 7,
+	/** Percepção, alcance e interação, com o controle corporal de que eles dependem. */
+	Interaction = 1 << 8
 };
 ENUM_CLASS_FLAGS(EHMTestCapability);
 
@@ -267,6 +305,13 @@ struct HUMANMOTIONTESTS_API FHMTestOptions
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")
 	FName LocomotionProfile;
 
+	/**
+	 * Perfil de estudo, que não está na lista do personagem: isola uma variável de cada vez sem aparecer entre as escolhas do jogador.
+	 * Preenchido, vale no lugar de LocomotionProfile.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")
+	TObjectPtr<class UHMCharacterLocomotionProfile> StudyProfile;
+
 	/** Funcionalidades ligadas (bit = valor de EHMLocomotionFeature). -1 = não mexer. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")
 	int32 FeatureMask = -1;
@@ -285,6 +330,13 @@ struct HUMANMOTIONTESTS_API FHMTestOptions
 	/** Teto de quadros por segundo durante o teste, para dt comparável. 0 = não limitar. Restaurado ao fim. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")
 	float MaxFPS = 60.0f;
+
+	/**
+	 * Duração de cada quadro, em segundos, repetida em ciclo. Preenchida, o teste corre num relógio sintético (UHMSyntheticTimeStep) e
+	 * MaxFPS não vale: mede o efeito do tamanho do quadro sem a cadência da máquina. Vazia = tempo real.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")
+	TArray<float> FrameTimes;
 
 	/** Pasta (dentro de Saved/HumanMotion) do resultado. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")

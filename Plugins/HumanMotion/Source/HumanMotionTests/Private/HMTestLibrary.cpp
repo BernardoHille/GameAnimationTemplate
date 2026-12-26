@@ -761,7 +761,7 @@ namespace HumanMotion::TestLibraryPrivate
 	TArray<FHMTestDefinition> BuildAll()
 	{
 		TArray<FHMTestDefinition> Tests;
-		Tests.Reserve(50);
+		Tests.Reserve(119);
 		AddStraightTests(Tests);
 		AddDirectionTests(Tests);
 		AddCrouchAndJumpTests(Tests);
@@ -770,6 +770,8 @@ namespace HumanMotion::TestLibraryPrivate
 		AddCompositeTests(Tests);
 		AddLocomotionPhase2Tests(Tests);
 		AddBodyControlTests(Tests);
+		AddLocomotionPhase21Tests(Tests);
+		AddInteractionTests(Tests);
 		return Tests;
 	}
 }
@@ -1064,14 +1066,26 @@ namespace HumanMotion::Checks
 				TEXT("todos os passos amostrados, sem frame inválido, valor não finito ou descontinuidade"));
 
 			static const FName StepEvent(TEXT("Step"));
+			static const FName RepositionEvent(TEXT("Reposition"));
 			TArray<double> StepTimes;
+			TArray<double> RepositionTimes;
 			for (const FHMTelemetryEvent& Event : Observation.Events)
 			{
 				if (Event.Name == StepEvent)
 				{
 					StepTimes.Add(Event.Time);
 				}
+				else if (Event.Name == RepositionEvent)
+				{
+					RepositionTimes.Add(Event.Time);
+				}
 			}
+			// Um passo que reposiciona o personagem recomeça a coleta, e o aquecimento com ela. O teleporte é do teste, não do personagem.
+			const auto IsRepositioning = [&RepositionTimes](const double Time)
+			{
+				const int32 Last = Algo::UpperBound(RepositionTimes, Time) - 1;
+				return RepositionTimes.IsValidIndex(Last) && Time - RepositionTimes[Last] <= WarmupSeconds;
+			};
 			if (Observation.Samples.IsEmpty() || StepTimes.IsEmpty())
 			{
 				FHMCheckResult Judged = Out;
@@ -1092,7 +1106,7 @@ namespace HumanMotion::Checks
 				NumNonFinite += HasOnlyFiniteValues(Sample) ? 0 : 1;
 				if (!Sample.bValid)
 				{
-					if (Sample.Time > Warm)
+					if (Sample.Time > Warm && !IsRepositioning(Sample.Time))
 					{
 						if (NumInvalid == 0)
 						{
@@ -1120,7 +1134,7 @@ namespace HumanMotion::Checks
 			int32 NumTeleports = 0;
 			for (const FHMTelemetryEvent& Event : Observation.Events)
 			{
-				NumTeleports += Event.Name == HumanMotion::Events::Teleport && Event.Time > Warm ? 1 : 0;
+				NumTeleports += Event.Name == HumanMotion::Events::Teleport && Event.Time > Warm && !IsRepositioning(Event.Time) ? 1 : 0;
 			}
 			int32 NumEmptySteps = 0;
 			for (const int32 Count : SamplesPerStep)

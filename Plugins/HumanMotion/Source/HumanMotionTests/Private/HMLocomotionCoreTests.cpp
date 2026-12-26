@@ -1618,7 +1618,19 @@ bool FHMCoreLocomotionStopTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("500² / (2 * 50)"), Matched, 2500.0f, 0.1f);
 	TestNearlyEqual(TEXT("Para onde a animação para"), GetStopDistance(500.0f, Matched), 50.0f, 1.0e-2f);
 	TestNearlyEqual(TEXT("Distância curta demais: limite superior"), MatchBraking(500.0f, 10.0f, 2000.0f, Settings), 3200.0f, 0.1f);
-	TestNearlyEqual(TEXT("Longa demais: limite inferior"), MatchBraking(500.0f, 500.0f, 2000.0f, Settings), 1300.0f, 0.1f);
+	// 500² / (2 * 1300) = 96,2 cm: a maior distância que o limite inferior alcança.
+	TestNearlyEqual(TEXT("No alcance do limite inferior"), MatchBraking(500.0f, 96.2f, 2000.0f, Settings), 1300.0f, 1.0f);
+	TestNearlyEqual(TEXT("Um pouco além, ainda perto dele"), MatchBraking(500.0f, 100.0f, 2000.0f, Settings), 1353.0f, 5.0f);
+	TestNearlyEqual(TEXT("Fora de alcance: a frenagem do perfil"), MatchBraking(500.0f, 500.0f, 2000.0f, Settings), 2000.0f, 0.1f);
+	float Previous = MatchBraking(500.0f, 20.0f, 2000.0f, Settings);
+	float LargestJump = 0.0f;
+	for (float Distance = 20.5f; Distance <= 400.0f; Distance += 0.5f)
+	{
+		const float Current = MatchBraking(500.0f, Distance, 2000.0f, Settings);
+		LargestJump = FMath::Max(LargestJump, FMath::Abs(Current - Previous));
+		Previous = Current;
+	}
+	TestTrue(TEXT("Nenhum salto entre distâncias vizinhas"), LargestJump < 80.0f);
 	for (const float Distance : { 0.0f, -5.0f, NaN })
 	{
 		const float Braking = MatchBraking(500.0f, Distance, 2000.0f, Settings);
@@ -1677,6 +1689,21 @@ bool FHMCoreFootAdjustmentTest::RunTest(const FString& Parameters)
 	const FFootAdjustment OnUpper = GetFootAdjustment(Sole, HeelOnStep, 1.0, 0.0, Settings);
 	TestNearlyEqual(TEXT("Muito calcanhar no degrau: não desloca"), OnUpper.Slide, 0.0, 1.0e-6);
 	TestNearlyEqual(TEXT("Muito calcanhar no degrau: sobe a altura dele"), OnUpper.Lift, 18.0, 1.0e-4);
+
+	// Entre uma coisa e outra ele não para a meia altura: ou sai da quina, no chão, ou sobe. E quem já está saindo não muda de ideia.
+	for (int32 Index = 0; Index <= 24; ++Index)
+	{
+		HeelOnStep.HeelOverlap = 8.0f + 0.25f * Index;
+		for (const double Slid : { 0.0, 8.0 })
+		{
+			const FFootAdjustment Either = GetFootAdjustment(Sole, HeelOnStep, 1.0, 0.0, Settings, Slid);
+			const bool bAside = FMath::IsNearlyEqual(Either.Slide, static_cast<double>(HeelOnStep.HeelOverlap), 1.0e-4) && FMath::IsNearlyZero(Either.Lift, 1.0e-4);
+			const bool bUpper = FMath::IsNearlyZero(Either.Slide, 1.0e-4) && FMath::IsNearlyEqual(Either.Lift, 18.0, 1.0e-4);
+			TestTrue(FString::Printf(TEXT("Calcanhar %.2f cm sobre o degrau: nem no ar, nem dentro dele"), HeelOnStep.HeelOverlap), bAside || bUpper);
+		}
+	}
+	HeelOnStep.HeelOverlap = 12.0f;
+	TestTrue(TEXT("Já saindo da quina, continua"), GetFootAdjustment(Sole, HeelOnStep, 1.0, 0.0, Settings, 8.0).Slide > 11.0 && GetFootAdjustment(Sole, HeelOnStep, 1.0, 0.0, Settings).Slide == 0.0);
 
 	FFootAdjustment Previous = GetFootAdjustment(Sole, ToeOnStep, 0.0, 100.0, Settings);
 	double LargestJump = 0.0;

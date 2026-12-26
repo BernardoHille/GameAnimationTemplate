@@ -22,5 +22,29 @@ TOptional<double> FHMOriginalReference::Find(FName Metric) const
 	{
 		Value = FootPenetrationP95;
 	}
+	else if (Metric == GET_MEMBER_NAME_CHECKED(FHMOriginalReference, WindowDragMean))
+	{
+		Value = WindowDragMean;
+	}
+	else if (Metric == GET_MEMBER_NAME_CHECKED(FHMOriginalReference, WindowDragP95))
+	{
+		Value = WindowDragP95;
+	}
+	else if (Metric == GET_MEMBER_NAME_CHECKED(FHMOriginalReference, WindowDragMax))
+	{
+		Value = WindowDragMax;
+	}
+	else if (Metric == GET_MEMBER_NAME_CHECKED(FHMOriginalReference, WindowScrapeP95))
+	{
+		Value = WindowScrapeP95;
+	}
+	else if (Metric == GET_MEMBER_NAME_CHECKED(FHMOriginalReference, RestYawError))
+	{
+		Value = RestYawError;
+	}
+	else if (Metric == GET_MEMBER_NAME_CHECKED(FHMOriginalReference, MoveToError))
+	{
+		Value = MoveToError;
+	}
 	return Value >= 0.0f ? TOptional<double>(static_cast<double>(Value)) : TOptional<double>();
 }
