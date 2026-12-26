@@ -10,21 +10,23 @@ public class HumanMotion : ModuleRules
 
 		PublicDependencyModuleNames.AddRange(new string[]
 		{
+			"AnimGraphRuntime",
 			"Core",
 			"CoreUObject",
 			"Engine",
+			"PoseSearch",
 			"UMG",
 		});
 
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
-			"AnimGraphRuntime",
+			"AnimationCore",
 			"BlendStack",
 			"EnhancedInput",
 			"GameplayTags",
+			"ImageCore",
 			"InputCore",
 			"Json",
-			"PoseSearch",
 			"RenderCore",
 			"RHI",
 			"Slate",

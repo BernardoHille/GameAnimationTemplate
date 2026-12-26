@@ -1,0 +1,459 @@
+// Copyright (c) 2026 BernardoHille. Todos os direitos reservados.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "CollisionQueryParams.h"
+#include "Components/ActorComponent.h"
+#include "Locomotion/HMAnimPropertyOverrides.h"
+#include "Locomotion/HMCharacterLocomotionProfile.h"
+#include "Locomotion/HMLocomotionMath.h"
+#include "Locomotion/HMLocomotionTypes.h"
+#include "HMLocomotionComponent.generated.h"
+
+class AController;
+class ACharacter;
+class FNumericProperty;
+class FObjectProperty;
+class FProperty;
+class FStructProperty;
+class UAnimInstance;
+class UCharacterMovementComponent;
+class UHMBodyControlComponent;
+class UHMInputProfile;
+struct FAnimNode_HMBodyMechanics;
+struct FAnimNode_MotionMatching;
+class UHMSkeletonProfile;
+class USkeletalMesh;
+class USkeletalMeshComponent;
+struct FHitResult;
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FHMProfileChangedSignature, UHMCharacterLocomotionProfile*, Profile);
+
+/**
+ * Conduz a locomoção de um ACharacter segundo um perfil. Não substitui o CharacterMovement nem o Animation Blueprint: escreve
+ * os parâmetros deles depois do dono e antes de serem usados. Com um perfil passthrough não escreve nada e devolve tudo.
+ *
+ * Ordem no quadro: tudo de que o CharacterMovement depende -> este componente -> CharacterMovement -> malha.
+ * O nó HM Body Mechanics, no pós-processo da malha, lê GetBodyMechanicsInput() e aplica a pose.
+ */
+UCLASS(ClassGroup = (HumanMotion), meta = (BlueprintSpawnableComponent, DisplayName = "HM Locomotion"))
+class HUMANMOTION_API UHMLocomotionComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:
+	UHMLocomotionComponent();
+
+	// --- Configuração ---
+
+	/** Perfis disponíveis em jogo, na ordem em que CycleProfile os percorre. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	TArray<TObjectPtr<UHMCharacterLocomotionProfile>> Profiles;
+
+	/** Perfil inicial. Vazio = o primeiro da lista. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	TObjectPtr<UHMCharacterLocomotionProfile> InitialProfile;
+
+	/** Ação de movimento (para ler a deflexão da alavanca) e velocidades de referência do personagem original. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	TObjectPtr<UHMInputProfile> InputProfile;
+
+	/** Ossos, curvas de contato e variável de marcha do personagem. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	TObjectPtr<UHMSkeletonProfile> SkeletonProfile;
+
+	/** Animation Blueprint que aplica a pose (contém o nó HM Body Mechanics). Substitui o pós-processo da malha. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	TSubclassOf<UAnimInstance> PostProcessAnimClass;
+
+	/** Variáveis do Animation Blueprint principal que recebem o conjunto de bancos, os tempos de mistura e o giro da trajetória. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	FName MotionSetVariable = TEXT("HM_MotionSet");
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	FName TuningVariable = TEXT("HM_Tuning");
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	FName TrajectoryTurnRateVariable = TEXT("HM_TrajectoryTurnRate");
+
+	/** Booleana. Fica verdadeira por alguns quadros quando o conjunto de bancos muda, para a busca recomeçar no estilo novo. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	FName RestartSearchVariable = TEXT("HM_RestartSearch");
+
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	TEnumAsByte<ECollisionChannel> GroundTraceChannel = ECC_Visibility;
+
+	/** Semente das variações de repouso, para execuções repetíveis. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "HumanMotion|Locomotion")
+	int32 VariationSeed = 7;
+
+	// --- Controle ---
+
+	/** Troca o perfil sem reiniciar movimento nem animação. nullptr = nenhum, equivalente a passthrough. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Locomotion")
+	void SetProfile(UHMCharacterLocomotionProfile* NewProfile);
+
+	/** Procura em Profiles pelo ProfileName. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Locomotion")
+	bool SetProfileByName(FName Name);
+
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Locomotion")
+	void CycleProfile();
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Locomotion")
+	UHMCharacterLocomotionProfile* GetProfile() const { return Profile; }
+
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Locomotion")
+	void SetFeatureEnabled(EHMLocomotionFeature Feature, bool bEnabled);
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Locomotion")
+	bool IsFeatureEnabled(EHMLocomotionFeature Feature) const;
+
+	/** Uma linha por funcionalidade. Bit = valor de EHMLocomotionFeature. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Locomotion")
+	void SetFeatureMask(int32 Mask);
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Locomotion")
+	int32 GetFeatureMask() const { return FeatureMask; }
+
+	/** Reaplica o perfil atual depois de uma edição do asset. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Locomotion")
+	void RefreshProfile();
+
+	/** Zera cansaço, molas e relógios. Chamado nos teleportes e no início dos testes. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Locomotion")
+	void ResetDynamics();
+
+	/** Impõe o cansaço, para testar a respiração sem correr. 0..1. */
+	UFUNCTION(BlueprintCallable, Category = "HumanMotion|Locomotion")
+	void SetEffort(float NewEffort);
+
+	// --- Leitura ---
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Locomotion")
+	const FHMLocomotionState& GetState() const { return State; }
+
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Locomotion")
+	const FHMBodyMechanicsOutput& GetBodyOutput() const { return BodyOutput; }
+
+	/** Velocidade para a frente que o perfil atual declara para a marcha. Zero se passthrough: vale a do InputProfile. */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Locomotion")
+	float GetDeclaredSpeed(EHMGait Gait) const;
+
+	/** Custo do último tick na game thread. ms. */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Locomotion")
+	float GetLastTickCostMs() const { return LastTickCostMs; }
+
+	/** Verdadeiro se o pós-processo com o nó de pose está instalado na malha. */
+	UFUNCTION(BlueprintPure, Category = "HumanMotion|Locomotion")
+	bool IsPoseLayerInstalled() const;
+
+	UPROPERTY(BlueprintAssignable, Category = "HumanMotion|Locomotion")
+	FHMProfileChangedSignature OnProfileChanged;
+
+	// --- Nó de pose (game thread, em PreUpdate) ---
+
+	const FHMBodyMechanicsInput& GetBodyMechanicsInput() const { return BodyInput; }
+	/** O nó se apresenta: enquanto Instance existir, o resultado da última avaliação é lido direto dele. */
+	void AttachBodyMechanicsNode(const UAnimInstance* Instance, const FAnimNode_HMBodyMechanics* Node)
+	{
+		BodyNodeInstance = Instance;
+		BodyNode = Node;
+	}
+
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+
+protected:
+	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+private:
+	/**
+	 * Valor do CharacterMovement que o dono também escreve, em todo quadro ou uma vez só. Distingue o que é dele do que é nosso:
+	 * sem isso, um fator aplicado sobre o próprio resultado se acumularia, e não haveria o que devolver.
+	 */
+	struct FOwnedValue
+	{
+		/** Último valor escrito pelo dono. */
+		float Read(float Current);
+		void Override(float& Field, float Value);
+		void Release(float& Field);
+		bool IsOverridden() const { return bWritten; }
+
+	private:
+		float Owner = 0.0f;
+		float Written = 0.0f;
+		bool bWritten = false;
+	};
+
+	struct FOwnedMovement
+	{
+		FOwnedValue MaxWalkSpeed;
+		FOwnedValue MinAnalogWalkSpeed;
+		FOwnedValue MaxAcceleration;
+		FOwnedValue BrakingDeceleration;
+		FOwnedValue BrakingFrictionFactor;
+		FOwnedValue GroundFriction;
+	};
+
+	/** Frenagem em andamento, da soltura da entrada até parar. */
+	struct FStopTracker
+	{
+		bool bActive = false;
+		bool bMatched = false;
+		/** O pé ainda está pousando: nem a parada nem a frenagem começaram. */
+		bool bWaiting = false;
+		/** Fixada na soltura. Zero = ainda não fixada. */
+		float BaseDeceleration = 0.0f;
+		/** Em vigor: a da soltura ou a casada com a animação. */
+		float Deceleration = 0.0f;
+		double StartTime = 0.0;
+		/** Caminho andado sobre a base desde a soltura. cm. */
+		float Traveled = 0.0f;
+		TWeakObjectPtr<const UObject> MatchedAnimation;
+		HumanMotion::Locomotion::FStopFollower Follower;
+		bool bFollowing = false;
+		/** Traveled ao começar a seguir a animação. */
+		float FollowStart = 0.0f;
+		/** Velocidade que a cápsula deve ter no fim deste quadro. Só vale seguindo a animação. */
+		float FollowSpeed = 0.0f;
+	};
+
+	/** Virada em ângulo fechado em andamento. O CharacterMovement só executa a velocidade calculada aqui. */
+	struct FPivot
+	{
+		bool bActive = false;
+		/** Ainda a caminho de TurnPoint. Sempre falso quando o perfil não aprofunda a virada. */
+		bool bSlowing = false;
+		/** A velocidade mais lenta da virada e a pedida quando ela foi calculada. */
+		FVector2D TurnPoint = FVector2D::ZeroVector;
+		FVector2D Target = FVector2D::ZeroVector;
+		/** Quanto falta para a cápsula terminar a virada. s. */
+		float Remaining = 0.0f;
+		/** O que a previsão de trajetória deve ler depois do movimento. */
+		float PredictedFriction = 0.0f;
+		float PredictedBraking = 0.0f;
+	};
+
+	/**
+	 * Virada em andamento. A busca a cada quadro trocaria de animação no meio dela, com o pé no chão, porque o fim da virada nunca
+	 * se parece por completo com a trajetória prevista. Enquanto o pedido é o mesmo, vale a primeira escolha.
+	 *
+	 * A partida fica de fora: a aceleração da cápsula varia com o perfil, e sem busca a taxa de reprodução não a acompanha.
+	 */
+	struct FSearchHold
+	{
+		TWeakObjectPtr<const UObject> Animation;
+		FVector Direction = FVector::ZeroVector;
+		EHMGait Gait = EHMGait::Walk;
+		float Time = 0.0f;
+		/** Instante da animação em que ela retoma a velocidade de cruzeiro. s. */
+		float ClipEnd = 0.0f;
+		/** Taxa em que a animação termina a virada junto com a cápsula. */
+		float Rate = 1.0f;
+		/** Quadros em que a busca ainda fica livre depois de um pedido novo. */
+		int32 OpenFrames = 0;
+		bool bDone = false;
+	};
+
+	/** O que a animação de parada em reprodução ainda anda, em cm. */
+	struct FStopClip
+	{
+		const UObject* Animation = nullptr;
+		float Remaining = 0.0f;
+		/** No próximo quadro. */
+		float Step = 0.0f;
+	};
+
+	/** Pontos da sola, medidos na pose de referência. */
+	struct FFootRig
+	{
+		int32 FootBone = INDEX_NONE;
+		int32 BallBone = INDEX_NONE;
+		FVector HeelInFoot = FVector::ZeroVector;
+		FVector BallInBall = FVector::ZeroVector;
+		FVector ToeInBall = FVector::ZeroVector;
+
+		bool IsValid() const { return FootBone != INDEX_NONE && BallBone != INDEX_NONE; }
+	};
+
+	/** Posição do pé no quadro anterior, para medir a velocidade dele. */
+	struct FFootTrack
+	{
+		bool bValid = false;
+		FVector Location = FVector::ZeroVector;
+	};
+
+	/** Variáveis do Animation Blueprint principal que o perfil preenche, e o que havia nelas. */
+	struct FPublishedVariables
+	{
+		const FObjectProperty* MotionSet = nullptr;
+		const FStructProperty* Tuning = nullptr;
+		const FNumericProperty* TurnRate = nullptr;
+		const FBoolProperty* RestartSearch = nullptr;
+		TWeakObjectPtr<UObject> OriginalMotionSet;
+		FHMMotionMatchingTuning OriginalTuning;
+		double OriginalTurnRate = 0.0;
+		/** Quadros que faltam com a busca reiniciada. */
+		int32 RestartFrames = 0;
+		bool bWritten = false;
+	};
+
+	/** Garante que o CharacterMovement espere este componente, e que ele espere tudo de que o CharacterMovement depende. */
+	void SyncTickOrder();
+	void ReleaseTickOrder();
+	void InstallPoseLayer();
+	/** Troca o conjunto de bancos da instância e, se ele mudou mesmo, pede uma busca nova. */
+	void WriteMotionSet(UObject* MotionSet);
+	void BuildRig();
+	/** Espera a avaliação paralela da malha: até ela terminar, a memória dos nós e das variáveis é da thread de animação. */
+	void FinishAnimationWork() const;
+	void ApplyAnimationSettings();
+	void BindVariables(UAnimInstance* Instance);
+	void RestoreVariables();
+	void RestoreMovement();
+	/** Zera o que depende do quadro anterior. */
+	void ResetFilters();
+	bool IsActiveProfile() const { return Profile && !Profile->bPassthrough; }
+
+	void UpdateInput(float DeltaTime);
+	void UpdateKinematics();
+	void UpdateGround(float DeltaTime);
+	void UpdateMovement(float DeltaTime);
+	void UpdateStop(float DeltaTime);
+	void UpdateEffort(float DeltaTime);
+	void UpdateIdle(float DeltaTime);
+	void UpdateFeet(float DeltaTime);
+	/** Slide é o quanto o nó já moveu o pé: a pose lida o inclui, e medir sobre ela desfaria o ajuste a cada quadro. */
+	void TraceFoot(const FFootRig& Rig, FFootTrack& Track, FHMFootGround& Ground, float Slide, float Tilt, float DeltaTime) const;
+	void PublishAnimationVariables();
+	void BuildBodyInput(float DeltaTime);
+	/** Partes do retrato que dependem de onde a malha está. */
+	void UpdateComponentSpaceInput();
+
+	/** O CharacterMovement acabou de mover a malha, que ainda não animou: leva o retrato para o lugar novo. */
+	UFUNCTION()
+	void HandleMovementUpdated(float DeltaSeconds, FVector OldLocation, FVector OldVelocity);
+
+	/** Deflexão da ação de movimento, 0..1. Falso se não houver como ler ou se a entrada vier de outro lugar. */
+	bool ReadMoveAction(float& OutMagnitude) const;
+	/** Atualiza OwnerGait e devolve o valor que está na variável. Falso se ela não existir. */
+	bool UpdateOwnerGait(EHMGait& OutStored);
+	/** Velocidade que o personagem original declara para a marcha. Zero = desconhecida. */
+	float GetReferenceSpeed(EHMGait Gait) const;
+	/** Superfície na vertical de Point, entre Above e Below. Falso sem superfície ou dentro de um obstáculo. */
+	bool TraceFloor(const FVector& Point, double Above, double Below, FHitResult& OutHit) const;
+
+	/** Marcha declarada pelo personagem. Falso se a variável não existir. */
+	bool ReadGait(EHMGait& OutGait) const;
+	void WriteGait(EHMGait Gait) const;
+	/** Distância no plano que falta à raiz da animação de parada em execução. Negativo = não há parada tocando. cm. */
+	FStopClip ReadStopClip(float DeltaTime) const;
+	/** Nó de Motion Matching que mais pesa na pose e já está tocando algo. */
+	FAnimNode_MotionMatching* FindMotionMatchingNode() const;
+	void UpdateSearchHold(float DeltaTime);
+	/** Suspende a busca enquanto a passada interrompida pousa o pé. Devolve se está esperando. */
+	bool WaitForStep();
+	void HoldSearch(FAnimNode_MotionMatching* Node, float Rate = 1.0f);
+	void StopIdleBreak(float BlendTime);
+
+	UPROPERTY(Transient)
+	TObjectPtr<UHMCharacterLocomotionProfile> Profile;
+
+	/** Pós-processo que a malha usava antes do nosso, para devolver. */
+	UPROPERTY(Transient)
+	TSubclassOf<UAnimInstance> PreviousPostProcessClass;
+
+	TWeakObjectPtr<ACharacter> Character;
+	TWeakObjectPtr<UCharacterMovementComponent> Movement;
+	TWeakObjectPtr<USkeletalMeshComponent> Mesh;
+	TWeakObjectPtr<UHMBodyControlComponent> BodyControl;
+	TWeakObjectPtr<UAnimInstance> ConfiguredInstance;
+
+	int32 FeatureMask = MAX_int32;
+	FHMLocomotionState State;
+	FHMBodyMechanicsInput BodyInput;
+	FHMBodyMechanicsOutput BodyOutput;
+	TWeakObjectPtr<const UAnimInstance> BodyNodeInstance;
+	/** Só vale enquanto BodyNodeInstance existir. */
+	const FAnimNode_HMBodyMechanics* BodyNode = nullptr;
+	FHMAnimPropertyOverrides AnimOverrides;
+	FPublishedVariables Published;
+	FOwnedMovement Owned;
+	FStopTracker Stop;
+	FPivot Pivot;
+	FSearchHold SearchHold;
+	/** Nó com a busca suspensa por nós. Só vale enquanto ConfiguredInstance for a mesma. */
+	FAnimNode_MotionMatching* HeldNode = nullptr;
+	/** Multiplicador de taxa que o nó tinha antes da suspensão. */
+	float HeldRateMultiplier = 1.0f;
+	HumanMotion::Locomotion::FGaitSelector GaitSelector;
+
+	/** Lista do CharacterMovement já copiada, para só refazer a ordem quando ela mudar, e o que foi acrescentado à nossa. */
+	TArray<FTickPrerequisite> KnownPrerequisites;
+	TArray<FTickPrerequisite> AddedPrerequisites;
+	TWeakObjectPtr<AController> KnownController;
+
+	/** Marcha escolhida pelo personagem antes da nossa correção. */
+	EHMGait OwnerGait = EHMGait::Run;
+	EHMGait WrittenGait = EHMGait::Run;
+	bool bGaitWritten = false;
+	/** Quadros seguidos em que o dono desfez a nossa escrita: prova de que ele reescreve a marcha sempre. */
+	int32 NumGaitRewrites = 0;
+	const FProperty* GaitProperty = nullptr;
+	TWeakObjectPtr<const UClass> GaitClass;
+
+	/** Direção pedida, no plano, e quanto do vetor de entrada o CharacterMovement vai receber. */
+	FVector RequestedDirection = FVector::ZeroVector;
+	float MovementInputScale = 1.0f;
+	float InputResponse = 0.0f;
+	/** Frenagem que o dono usa sem entrada, para prever a parada quando a frenagem não é nossa. */
+	float OwnerReleaseDeceleration = 0.0f;
+	/** Pesos suavizados das funcionalidades, para nada saltar ao ligar e desligar. */
+	float FeatureWeights[static_cast<int32>(EHMLocomotionFeature::Count)] = {};
+	float ProfileWeight = 0.0f;
+	float GroundWeight = 0.0f;
+	float UprightWeight = 0.0f;
+	float StillWeight = 0.0f;
+	/** Relógio do repouso para a pose: só zera depois que o peso some, senão o balanço saltaria na partida. */
+	float StillClock = 0.0f;
+
+	TWeakObjectPtr<const USkeletalMesh> RigAsset;
+	FFootRig FootRigs[2];
+	FFootTrack FootTracks[2];
+	int32 RootBoneIndex = 0;
+	FQuat RootToFacing = FQuat::Identity;
+	/** Frente do corpo no mundo, no plano. */
+	FVector BodyForward = FVector::ForwardVector;
+
+	FCollisionQueryParams GroundQuery;
+	double NextGroundQueryRefresh = 0.0;
+	bool bPathUneven = false;
+	/** Altura da malha em que as alturas dos pés foram convertidas. */
+	double FootReferenceHeight = 0.0;
+
+	/** Tempo do componente: acompanha a dilatação de tempo do ator, ao contrário do relógio do mundo. */
+	double Clock = 0.0;
+	/** Duração do quadro que produziu a velocidade e a pose lidas neste. */
+	float LastDeltaTime = 0.0f;
+	bool bHasLastState = false;
+	bool bResetPending = false;
+
+	FVector LastVelocity = FVector::ZeroVector;
+	FVector LastLocation = FVector::ZeroVector;
+	FVector SmoothedAcceleration = FVector::ZeroVector;
+	double SmoothedTurnRate = 0.0;
+	double BreathPhase = 0.0;
+	/** IdleTime em que a próxima quebra toca. Negativo = a sortear. */
+	double NextIdleBreak = -1.0;
+	int32 LastIdleBreak = INDEX_NONE;
+	TWeakObjectPtr<const UObject> ActiveIdleBreak;
+	float IdleBreakInterruptTime = 0.0f;
+	FRandomStream Random;
+	bool bTeleported = false;
+	bool bPoseLayerInstalled = false;
+	bool bWarnedVariables = false;
+	bool bWarnedIdleBreak = false;
+	float LastTickCostMs = 0.0f;
+};

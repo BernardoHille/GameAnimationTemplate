@@ -22,6 +22,11 @@
 			"LoadingPhase": "PreDefault"
 		},
 		{
+			"Name": "HumanMotionAnimGraph",
+			"Type": "UncookedOnly",
+			"LoadingPhase": "PreDefault"
+		},
+		{
 			"Name": "HumanMotionEditor",
 			"Type": "Editor",
 			"LoadingPhase": "Default"

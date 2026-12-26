@@ -1,0 +1,991 @@
+// Copyright (c) 2026 BernardoHille. Todos os direitos reservados.
+
+#include "Animation/AnimNode_HMBodyMechanics.h"
+#include "Animation/AnimInstance.h"
+#include "Animation/AnimInstanceProxy.h"
+#include "Animation/HMBodyMechanicsSolver.h"
+#include "AnimationRuntime.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "GameFramework/Actor.h"
+#include "HAL/PlatformTime.h"
+#include "Locomotion/HMLocomotionComponent.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "UObject/UnrealType.h"
+
+#include UE_INLINE_GENERATED_CPP_BY_NAME(AnimNode_HMBodyMechanics)
+
+namespace HumanMotion::BodyMechanicsNodePrivate
+{
+	/** Um engasgo não pode virar um passo de mola gigante com a entrada de um quadro só. */
+	constexpr double MaxDeltaTime = 0.1;
+	constexpr double ComponentSearchInterval = 1.0;
+	/** Tempo em que os ajustes de um perfil dão lugar aos do seguinte. */
+	constexpr double SettingsBlendTime = 0.15;
+
+	/** Abaixo disto o osso não é escrito: cm e graus. */
+	constexpr double LocationTolerance = 0.001;
+	constexpr double AngleTolerance = 0.001;
+
+	constexpr double PostureFrequency = 10.0;
+	constexpr double AirborneFrequency = 12.0;
+	/**
+	 * A passada andando dura cerca de 1 s. Nesse ritmo a mola crítica atrasa 2·atan(6,3 / ω): com 7 rad/s seriam 0,23 s, e o peso
+	 * chegaria a um pé quando ele já estivesse saindo do chão. Com 14 são 0,13 s, ainda dentro do apoio.
+	 */
+	constexpr double WeightShiftFrequency = 14.0;
+
+	/** Quanto a cabeça desfaz do que o tronco faz, para o olhar não ir junto. */
+	constexpr double PostureGazeShare = 0.7;
+	constexpr double LeanGazeShare = 0.6;
+	/** Divisão de um giro entre pescoço e cabeça. */
+	constexpr double NeckShare = 0.4;
+	constexpr double HeadReferenceFrequency = 6.0;
+	constexpr double MaxHeadCorrection = 5.0;
+
+	/** Velocidades em que a contrarrotação está inteira e em que a transferência de peso começa a sumir e some. cm/s. */
+	constexpr double CounterRotationSpeed = 120.0;
+	constexpr double WeightShiftFadeStart = 180.0;
+	constexpr double WeightShiftFadeEnd = 350.0;
+
+	/** Volume do pulmão em que o tórax está como a animação o deixou. */
+	constexpr double RestingBreath = 0.4;
+	constexpr double LumbarShare = 0.5;
+	constexpr double ArmCompensation = 0.5;
+
+	/** Inclinação da pelve por cm de balanço em repouso, e seu limite. graus. */
+	constexpr double SwayRollPerCm = 0.5;
+	constexpr double MaxSwayRoll = 1.0;
+
+	/** Extensão da perna a partir da qual a pelve cede, em relação ao comprimento. */
+	constexpr double DropReach = 0.98;
+	constexpr double HoldReach = 0.99;
+	constexpr double MaxHoldDrop = 8.0;
+
+	constexpr double ArmReach = 0.97;
+	constexpr double ArmSoftStart = 0.95;
+	constexpr double MaxClavicleHelp = 12.0;
+	constexpr double ClavicleHelpStart = 0.85;
+	constexpr double ClavicleHelpFull = 1.15;
+
+	void Step(HumanMotion::Locomotion::FCriticalSpring& Spring, double Target, double Frequency, double DeltaTime)
+	{
+		if (DeltaTime > 0.0)
+		{
+			Spring.Update(Target, Frequency, DeltaTime);
+		}
+	}
+
+	/**
+	 * Enquanto o pé sobe vale a frequência de subida, mesmo que ele já tenha passado do alvo: trocar para a de descida, mais lenta,
+	 * com a mola ainda em movimento o lançaria acima da quina.
+	 */
+	void StepFoot(HumanMotion::Locomotion::FCriticalSpring& Spring, double Target, const FHMFootContactSettings& Settings, double DeltaTime)
+	{
+		const bool bRising = Target > Spring.Value || Spring.Velocity > 0.0;
+		Step(Spring, Target, bRising ? Settings.RaiseFrequency : Settings.LowerFrequency, DeltaTime);
+	}
+
+	void MakeFinite(float& Value, float Min, float Max)
+	{
+		Value = FMath::IsFinite(Value) ? FMath::Clamp(Value, Min, Max) : 0.0f;
+	}
+
+	void MakeFinite(FVector& Value)
+	{
+		if (Value.ContainsNaN())
+		{
+			Value = FVector::ZeroVector;
+		}
+	}
+
+	void MakeFinite(FHMFootGround& Ground)
+	{
+		Ground.bValid = Ground.bValid && FMath::IsFinite(Ground.HeelHeight) && FMath::IsFinite(Ground.BallHeight)
+			&& FMath::IsFinite(Ground.ToeHeight) && FMath::IsFinite(Ground.AheadHeight)
+			&& FMath::IsFinite(Ground.EdgeHeight) && FMath::IsFinite(Ground.ToeOverlap) && FMath::IsFinite(Ground.HeelOverlap);
+	}
+
+	bool IsUsable(const FHMResolvedBodyControl& Control)
+	{
+		if (!FMath::IsFinite(Control.Weight) || Control.Weight <= 0.0f || Control.EffectorLocation.ContainsNaN() || Control.ElbowDirection.ContainsNaN()
+			|| Control.EffectorRotation.ContainsNaN())
+		{
+			return false;
+		}
+		return !Control.BoneRotations.ContainsByPredicate([](const TPair<FName, FQuat>& Rotation) { return Rotation.Value.ContainsNaN(); });
+	}
+
+	/** Leva os números de Current até Target. Chaves trocam na hora; listas e nomes ficam de fora, porque a pose não os usa. */
+	template <typename SettingsType>
+	void BlendSettings(SettingsType& Current, const SettingsType& Target, float Alpha)
+	{
+		for (TFieldIterator<FFloatProperty> It(SettingsType::StaticStruct()); It; ++It)
+		{
+			float* const Value = It->ContainerPtrToValuePtr<float>(&Current);
+			*Value = FMath::Lerp(*Value, *It->ContainerPtrToValuePtr<float>(&Target), Alpha);
+		}
+		for (TFieldIterator<FBoolProperty> It(SettingsType::StaticStruct()); It; ++It)
+		{
+			It->SetPropertyValue_InContainer(&Current, It->GetPropertyValue_InContainer(&Target));
+		}
+	}
+
+	float ReadContact(const FComponentSpacePoseContext& Output, FName Curve, bool bInvertedPercent)
+	{
+		bool bHasCurve = false;
+		const float Raw = Output.Curve.Get(Curve, bHasCurve, 0.0f);
+		if (!bHasCurve || !FMath::IsFinite(Raw))
+		{
+			return 0.0f;
+		}
+		return FMath::Clamp(bInvertedPercent ? 1.0f - Raw / 100.0f : Raw, 0.0f, 1.0f);
+	}
+}
+
+struct FAnimNode_HMBodyMechanics::FEvaluation
+{
+	struct FLeg
+	{
+		const FLimbSlots* Slots = nullptr;
+		const FSoleOffsets* Sole = nullptr;
+		const FHMFootGround* Ground = nullptr;
+		HumanMotion::Locomotion::FCriticalSpring* Lift = nullptr;
+		HumanMotion::Locomotion::FCriticalSpring* Tilt = nullptr;
+		HumanMotion::Locomotion::FCriticalSpring* Slide = nullptr;
+		FFootHeight* Height = nullptr;
+		/** Como a animação e a trava dos pés a deixaram. É para onde o pé volta depois que a pelve se mexe. */
+		HumanMotion::BodyMechanics::FLimbPose Entry;
+		HumanMotion::BodyMechanics::FSolePoints SolePoints;
+		double Length = 0.0;
+		double Contact = 0.0;
+	};
+
+	HumanMotion::BodyMechanics::FPoseChain Chain;
+	HumanMotion::BodyMechanics::FBodyFrame Axes;
+	TArray<FCompactPoseBoneIndex, TInlineAllocator<32>> Bones;
+	/** Posição na cadeia de cada giro dos controles, na ordem em que eles aparecem em Input.Controls. */
+	TArray<int32, TInlineAllocator<16>> ControlBones;
+	FLeg Legs[2];
+	/** No referencial do corpo: X = frente, Y = direita, Z = cima. */
+	FVector PelvisOffset = FVector::ZeroVector;
+	double DeltaTime = 0.0;
+	FTransform ComponentToWorld;
+};
+
+FAnimNode_HMBodyMechanics::FAnimNode_HMBodyMechanics()
+{
+	const auto Bone = [](const TCHAR* Name) { return FBoneReference(FName(Name)); };
+
+	Pelvis = Bone(TEXT("pelvis"));
+	Spine = { Bone(TEXT("spine_01")), Bone(TEXT("spine_02")), Bone(TEXT("spine_03")), Bone(TEXT("spine_04")), Bone(TEXT("spine_05")) };
+	Neck = { Bone(TEXT("neck_01")), Bone(TEXT("neck_02")) };
+	Head = Bone(TEXT("head"));
+
+	LeftArm.Extra = Bone(TEXT("clavicle_l"));
+	LeftArm.Upper = Bone(TEXT("upperarm_l"));
+	LeftArm.Lower = Bone(TEXT("lowerarm_l"));
+	LeftArm.End = Bone(TEXT("hand_l"));
+	RightArm.Extra = Bone(TEXT("clavicle_r"));
+	RightArm.Upper = Bone(TEXT("upperarm_r"));
+	RightArm.Lower = Bone(TEXT("lowerarm_r"));
+	RightArm.End = Bone(TEXT("hand_r"));
+
+	LeftLeg.Upper = Bone(TEXT("thigh_l"));
+	LeftLeg.Lower = Bone(TEXT("calf_l"));
+	LeftLeg.End = Bone(TEXT("foot_l"));
+	LeftLeg.Extra = Bone(TEXT("ball_l"));
+	LeftLeg.ContactCurve = TEXT("contact_l");
+	RightLeg.Upper = Bone(TEXT("thigh_r"));
+	RightLeg.Lower = Bone(TEXT("calf_r"));
+	RightLeg.End = Bone(TEXT("foot_r"));
+	RightLeg.Extra = Bone(TEXT("ball_r"));
+	RightLeg.ContactCurve = TEXT("contact_r");
+}
+
+// --- Ciclo de vida ---
+
+void FAnimNode_HMBodyMechanics::GatherDebugData(FNodeDebugData& DebugData)
+{
+	FString DebugLine = DebugData.GetNodeName(this);
+	DebugLine += TEXT("(");
+	AddDebugNodeData(DebugLine);
+	DebugLine += FString::Printf(TEXT(" Peso: %.2f Inclinação: %.1f / %.1f Postura: %.1f Pés: %.1f / %.1f Controles: %d Custo: %.3f ms)"),
+		Input.Weight, LastOutput.LeanLateral, LastOutput.LeanForward, LastOutput.PostureCorrection, LastOutput.LeftFootLift, LastOutput.RightFootLift,
+		LastOutput.ActiveControls, LastOutput.CostMs);
+	DebugData.AddDebugItem(DebugLine);
+	ComponentPose.GatherDebugData(DebugData);
+}
+
+void FAnimNode_HMBodyMechanics::PreUpdate(const UAnimInstance* InAnimInstance)
+{
+	UHMLocomotionComponent* Source = Component.Get();
+	if (!Source && InAnimInstance && FPlatformTime::Seconds() >= NextSearchSeconds)
+	{
+		NextSearchSeconds = FPlatformTime::Seconds() + HumanMotion::BodyMechanicsNodePrivate::ComponentSearchInterval;
+		const USkeletalMeshComponent* Mesh = InAnimInstance->GetSkelMeshComponent();
+		const AActor* Owner = Mesh ? Mesh->GetOwner() : nullptr;
+		Source = Owner ? Owner->FindComponentByClass<UHMLocomotionComponent>() : nullptr;
+		Component = Source;
+	}
+	if (!Source)
+	{
+		Input = FHMBodyMechanicsInput();
+		return;
+	}
+
+	Source->AttachBodyMechanicsNode(InAnimInstance, this);
+	Input = Source->GetBodyMechanicsInput();
+	SanitizeInput();
+	const UHMCharacterLocomotionProfile* Profile = Source->GetProfile();
+	// O passthrough tem os campos zerados. Copiá-los tiraria de uma vez os efeitos que Input.Weight está apagando aos poucos.
+	if (Profile && !Profile->bPassthrough)
+	{
+		CopySettings(*Profile, InAnimInstance ? InAnimInstance->GetDeltaSeconds() : 0.0f);
+	}
+	if (Input.bTeleported)
+	{
+		ResetState();
+	}
+}
+
+void FAnimNode_HMBodyMechanics::SanitizeInput()
+{
+	using namespace HumanMotion::BodyMechanicsNodePrivate;
+
+	for (float* Value : { &Input.Weight, &Input.LeanWeight, &Input.PostureWeight, &Input.SecondaryWeight, &Input.BreathingWeight, &Input.IdleWeight,
+		&Input.FootWeight, &Input.PelvisWeight, &Input.Breath, &Input.Effort })
+	{
+		MakeFinite(*Value, 0.0f, 1.0f);
+	}
+	MakeFinite(Input.Speed, 0.0f, 1.0e5f);
+	MakeFinite(Input.IdleTime, 0.0f, 1.0e7f);
+	MakeFinite(Input.DesiredFacingDelta, -180.0f, 180.0f);
+	MakeFinite(Input.Forward);
+	MakeFinite(Input.LocalAcceleration);
+	MakeFinite(Input.LeftFoot);
+	MakeFinite(Input.RightFoot);
+	Input.Controls.RemoveAll([](const FHMResolvedBodyControl& Control) { return !IsUsable(Control); });
+}
+
+void FAnimNode_HMBodyMechanics::CopySettings(const UHMCharacterLocomotionProfile& Profile, float DeltaTime)
+{
+	using namespace HumanMotion::BodyMechanicsNodePrivate;
+
+	// Amplitudes como a do quadril agem direto na pose, sem mola: trocar de perfil andando daria um tranco.
+	const float BlendAlpha = bHasSettings ? static_cast<float>(1.0 - FMath::Exp(-FMath::Max(0.0f, DeltaTime) / SettingsBlendTime)) : 1.0f;
+	BlendSettings(Lean, Profile.Lean, BlendAlpha);
+	BlendSettings(Posture, Profile.Posture, BlendAlpha);
+	BlendSettings(Feet, Profile.Feet, BlendAlpha);
+	BlendSettings(PelvisSettings, Profile.Pelvis, BlendAlpha);
+	BlendSettings(Secondary, Profile.Secondary, BlendAlpha);
+	BlendSettings(Breathing, Profile.Breathing, BlendAlpha);
+	BlendSettings(IdleMotion, Profile.Idle, BlendAlpha);
+	bHasSettings = true;
+}
+
+void FAnimNode_HMBodyMechanics::ResetDynamics(ETeleportType /*InTeleportType*/)
+{
+	ResetState();
+}
+
+void FAnimNode_HMBodyMechanics::ResetState()
+{
+	Dynamics = FDynamics();
+	PendingDeltaTime = 0.0f;
+}
+
+void FAnimNode_HMBodyMechanics::Initialize_AnyThread(const FAnimationInitializeContext& Context)
+{
+	FAnimNode_SkeletalControlBase::Initialize_AnyThread(Context);
+	ResetState();
+	UpdateCounter.Reset();
+}
+
+void FAnimNode_HMBodyMechanics::InitializeBoneReferences(const FBoneContainer& RequiredBones)
+{
+	using HumanMotion::BodyMechanics::FPoseChain;
+
+	Rig = FRig();
+	bRigValid = false;
+	if (!RequiredBones.IsValid())
+	{
+		return;
+	}
+
+	const auto AddBone = [this, &RequiredBones](FBoneReference& Reference)
+	{
+		if (Reference.BoneName.IsNone() || !Reference.Initialize(RequiredBones))
+		{
+			return static_cast<int32>(INDEX_NONE);
+		}
+		const FCompactPoseBoneIndex Index = Reference.GetCompactPoseIndex(RequiredBones);
+		if (!Index.IsValid())
+		{
+			return static_cast<int32>(INDEX_NONE);
+		}
+		const int32 Existing = Rig.Bones.IndexOfByKey(Index);
+		if (Existing != INDEX_NONE)
+		{
+			return Existing;
+		}
+		return Rig.Bones.Num() < FPoseChain::MaxBones ? Rig.Bones.Add(Index) : static_cast<int32>(INDEX_NONE);
+	};
+	const auto AddLimb = [&AddBone](FHMLimbBones& Limb)
+	{
+		FLimbSlots Slots;
+		Slots.Extra = AddBone(Limb.Extra);
+		Slots.Upper = AddBone(Limb.Upper);
+		Slots.Lower = AddBone(Limb.Lower);
+		Slots.End = AddBone(Limb.End);
+		return Slots;
+	};
+	const auto AddColumn = [&AddBone](TArray<FBoneReference>& References, TArray<int32>& OutSlots)
+	{
+		for (FBoneReference& Reference : References)
+		{
+			const int32 Slot = AddBone(Reference);
+			if (Slot != INDEX_NONE)
+			{
+				OutSlots.AddUnique(Slot);
+			}
+		}
+	};
+
+	// As pernas primeiro: se a coluna configurada for longa demais, não são elas que ficam de fora.
+	Rig.Pelvis = AddBone(Pelvis);
+	Rig.LeftLeg = AddLimb(LeftLeg);
+	Rig.RightLeg = AddLimb(RightLeg);
+	AddColumn(Spine, Rig.Spine);
+	AddColumn(Neck, Rig.Neck);
+	Rig.Head = AddBone(Head);
+	Rig.LeftArm = AddLimb(LeftArm);
+	Rig.RightArm = AddLimb(RightArm);
+	bRigValid = Rig.Pelvis != INDEX_NONE && !Rig.Spine.IsEmpty() && Rig.LeftLeg.HasChain() && Rig.RightLeg.HasChain();
+	if (!bRigValid)
+	{
+		// Sem isto o nó só ficaria parado. O aviso aparece no próprio nó, no editor; os ossos opcionais faltam em silêncio.
+		for (FBoneReference* Required : { &Pelvis, &LeftLeg.Upper, &LeftLeg.Lower, &LeftLeg.End, &RightLeg.Upper, &RightLeg.Lower, &RightLeg.End })
+		{
+			InitializeAndValidateBoneRef(*Required, RequiredBones);
+		}
+	}
+
+	Rig.Ancestors.SetNumZeroed(Rig.Bones.Num());
+	for (int32 Bone = 0; Bone < Rig.Bones.Num(); ++Bone)
+	{
+		for (int32 Other = 0; Other < Rig.Bones.Num(); ++Other)
+		{
+			if (Other != Bone && RequiredBones.BoneIsChildOf(Rig.Bones[Bone], Rig.Bones[Other]))
+			{
+				Rig.Ancestors[Bone] |= uint64(1) << Other;
+			}
+		}
+	}
+
+	// Mesma medida da telemetria (UHMCharacterTelemetryComponent::BuildRig): os dois precisam falar da mesma sola.
+	const FReferenceSkeleton& Skeleton = RequiredBones.GetReferenceSkeleton();
+	const auto MeasureSole = [this, &RequiredBones, &Skeleton](const FHMLimbBones& Leg, const FLimbSlots& Slots)
+	{
+		FSoleOffsets Sole;
+		if (Slots.End == INDEX_NONE || Slots.Extra == INDEX_NONE)
+		{
+			return Sole;
+		}
+		const FTransform Foot = FAnimationRuntime::GetComponentSpaceTransformRefPose(Skeleton, Leg.End.GetMeshPoseIndex(RequiredBones).GetInt());
+		const FTransform Ball = FAnimationRuntime::GetComponentSpaceTransformRefPose(Skeleton, Leg.Extra.GetMeshPoseIndex(RequiredBones).GetInt());
+		const FVector Forward = (Ball.GetLocation() - Foot.GetLocation()).GetSafeNormal2D();
+		if (Forward.IsZero())
+		{
+			return Sole;
+		}
+		const auto OnFloor = [](const FVector& Point) { return FVector(Point.X, Point.Y, 0.0); };
+		Sole.HeelInFoot = Foot.InverseTransformPosition(OnFloor(Foot.GetLocation() - Forward * HeelBackOffset));
+		Sole.BallInBall = Ball.InverseTransformPosition(OnFloor(Ball.GetLocation()));
+		Sole.ToeInBall = Ball.InverseTransformPosition(OnFloor(Ball.GetLocation() + Forward * ToeForwardOffset));
+		Sole.bValid = true;
+		return Sole;
+	};
+	Rig.LeftSole = MeasureSole(LeftLeg, Rig.LeftLeg);
+	Rig.RightSole = MeasureSole(RightLeg, Rig.RightLeg);
+}
+
+bool FAnimNode_HMBodyMechanics::IsValidToEvaluate(const USkeleton* /*Skeleton*/, const FBoneContainer& /*RequiredBones*/)
+{
+	return bRigValid;
+}
+
+void FAnimNode_HMBodyMechanics::UpdateInternal(const FAnimationUpdateContext& Context)
+{
+	FAnimNode_SkeletalControlBase::UpdateInternal(Context);
+
+	const FGraphTraversalCounter& ProxyCounter = Context.AnimInstanceProxy->GetUpdateCounter();
+	if (!UpdateCounter.WasSynchronizedCounter(ProxyCounter))
+	{
+		ResetState();
+	}
+	UpdateCounter.SynchronizeWith(ProxyCounter);
+
+	// A avaliação pode ser pulada: o tempo que passou não pode se perder.
+	const float DeltaTime = Context.GetDeltaTime();
+	PendingDeltaTime += FMath::IsFinite(DeltaTime) ? FMath::Max(0.0f, DeltaTime) : 0.0f;
+}
+
+void FAnimNode_HMBodyMechanics::EvaluateSkeletalControl_AnyThread(FComponentSpacePoseContext& Output, TArray<FBoneTransform>& OutBoneTransforms)
+{
+	using namespace HumanMotion::BodyMechanicsNodePrivate;
+
+	TRACE_CPUPROFILER_EVENT_SCOPE(HumanMotion::BodyMechanics);
+	const uint64 StartCycles = FPlatformTime::Cycles64();
+
+	const double DeltaTime = FMath::Min(static_cast<double>(PendingDeltaTime), MaxDeltaTime);
+	PendingDeltaTime = 0.0f;
+	LastOutput = FHMBodyMechanicsOutput();
+	LastOutput.LeftContact = ReadContact(Output, LeftLeg.ContactCurve, bContactIsInvertedPercent);
+	LastOutput.RightContact = ReadContact(Output, RightLeg.ContactCurve, bContactIsInvertedPercent);
+
+	if (!SolvePose(Output, DeltaTime, OutBoneTransforms))
+	{
+		OutBoneTransforms.Reset();
+		ResetState();
+	}
+	LastOutput.CostMs = static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - StartCycles));
+}
+
+// --- Pose ---
+
+bool FAnimNode_HMBodyMechanics::SolvePose(FComponentSpacePoseContext& Output, double DeltaTime, TArray<FBoneTransform>& OutBoneTransforms)
+{
+	using namespace HumanMotion::BodyMechanics;
+
+	const float EffectWeights = Input.LeanWeight + Input.PostureWeight + Input.SecondaryWeight + Input.BreathingWeight + Input.IdleWeight
+		+ Input.FootWeight + Input.PelvisWeight;
+	if (Input.Weight <= 0.0f || (EffectWeights <= 0.0f && Input.Controls.IsEmpty()))
+	{
+		return false;
+	}
+	// Antes de qualquer leitura: GetComponentSpaceTransform derruba o processo ao encontrar um valor não finito.
+	if (Output.ContainsNaN())
+	{
+		return false;
+	}
+
+	const FBoneContainer& RequiredBones = Output.AnimInstanceProxy->GetRequiredBones();
+	FEvaluation Evaluation;
+	Evaluation.DeltaTime = DeltaTime;
+	Evaluation.ComponentToWorld = Output.AnimInstanceProxy->GetComponentTransform();
+	Evaluation.Axes = FBodyFrame::Make(Input.Forward);
+	Evaluation.Bones.Append(Rig.Bones);
+	for (int32 Bone = 0; Bone < Rig.Bones.Num(); ++Bone)
+	{
+		Evaluation.Chain.Add(Output.Pose.GetComponentSpaceTransform(Rig.Bones[Bone]), Rig.Ancestors[Bone]);
+	}
+
+	// Um controle pode pedir qualquer osso do esqueleto. Entra na cadeia agora, para acompanhar tudo o que mexer acima dele.
+	for (const FHMResolvedBodyControl& Control : Input.Controls)
+	{
+		for (const TPair<FName, FQuat>& Rotation : Control.BoneRotations)
+		{
+			const int32 MeshIndex = RequiredBones.GetPoseBoneIndexForBoneName(Rotation.Key);
+			const FCompactPoseBoneIndex Index = MeshIndex != INDEX_NONE ? RequiredBones.MakeCompactPoseIndex(FMeshPoseBoneIndex(MeshIndex)) : FCompactPoseBoneIndex(INDEX_NONE);
+			int32 Slot = Index.IsValid() ? Evaluation.Bones.IndexOfByKey(Index) : static_cast<int32>(INDEX_NONE);
+			if (Slot == INDEX_NONE && Index.IsValid() && Evaluation.Chain.Num() < FPoseChain::MaxBones)
+			{
+				uint64 AncestorMask = 0;
+				const int32 NewSlot = Evaluation.Chain.Num();
+				for (int32 Other = 0; Other < NewSlot; ++Other)
+				{
+					if (RequiredBones.BoneIsChildOf(Index, Evaluation.Bones[Other]))
+					{
+						AncestorMask |= uint64(1) << Other;
+					}
+					else if (RequiredBones.BoneIsChildOf(Evaluation.Bones[Other], Index))
+					{
+						Evaluation.Chain.AddAncestor(Other, NewSlot);
+					}
+				}
+				Slot = Evaluation.Chain.Add(Output.Pose.GetComponentSpaceTransform(Index), AncestorMask);
+				Evaluation.Bones.Add(Index);
+			}
+			Evaluation.ControlBones.Add(Slot);
+		}
+	}
+
+	for (int32 Side = 0; Side < 2; ++Side)
+	{
+		const bool bLeft = Side == 0;
+		FEvaluation::FLeg& Leg = Evaluation.Legs[Side];
+		Leg.Slots = bLeft ? &Rig.LeftLeg : &Rig.RightLeg;
+		Leg.Sole = bLeft ? &Rig.LeftSole : &Rig.RightSole;
+		Leg.Ground = bLeft ? &Input.LeftFoot : &Input.RightFoot;
+		Leg.Lift = bLeft ? &Dynamics.LeftLift : &Dynamics.RightLift;
+		Leg.Tilt = bLeft ? &Dynamics.LeftTilt : &Dynamics.RightTilt;
+		Leg.Slide = bLeft ? &Dynamics.LeftSlide : &Dynamics.RightSlide;
+		Leg.Height = bLeft ? &Dynamics.LeftHeight : &Dynamics.RightHeight;
+		Leg.Contact = bLeft ? LastOutput.LeftContact : LastOutput.RightContact;
+		Leg.Entry.Upper = Evaluation.Chain[Leg.Slots->Upper];
+		Leg.Entry.Lower = Evaluation.Chain[Leg.Slots->Lower];
+		Leg.Entry.End = Evaluation.Chain[Leg.Slots->End];
+		Leg.Length = Leg.Entry.GetLength();
+		if (Leg.Sole->bValid)
+		{
+			const FTransform& Ball = Evaluation.Chain[Leg.Slots->Extra];
+			Leg.SolePoints.Heel = Leg.Entry.End.TransformPosition(Leg.Sole->HeelInFoot);
+			Leg.SolePoints.Ball = Ball.TransformPosition(Leg.Sole->BallInBall);
+			Leg.SolePoints.Toe = Ball.TransformPosition(Leg.Sole->ToeInBall);
+		}
+	}
+
+	UpdateDynamics(Evaluation);
+	ApplyTrunk(Evaluation);
+	StabilizeHead(Evaluation);
+	ApplyControls(Evaluation, true);
+	ApplyLegs(Evaluation);
+	ApplyControls(Evaluation, false);
+
+	LastOutput.PelvisOffset = Evaluation.PelvisOffset;
+	LastOutput.ActiveControls = Input.Controls.Num();
+
+	for (int32 Bone = 0; Bone < Evaluation.Chain.Num(); ++Bone)
+	{
+		if (Evaluation.Chain.IsTouched(Bone))
+		{
+			if (Evaluation.Chain[Bone].ContainsNaN())
+			{
+				LastOutput = FHMBodyMechanicsOutput();
+				return false;
+			}
+			OutBoneTransforms.Emplace(Evaluation.Bones[Bone], Evaluation.Chain[Bone]);
+		}
+	}
+	OutBoneTransforms.Sort(FCompareBoneTransformIndex());
+	return true;
+}
+
+void FAnimNode_HMBodyMechanics::UpdateDynamics(const FEvaluation& Evaluation)
+{
+	using namespace HumanMotion::BodyMechanics;
+	using namespace HumanMotion::BodyMechanicsNodePrivate;
+	using HumanMotion::Locomotion::GetLeanAngle;
+
+	const double DeltaTime = Evaluation.DeltaTime;
+	Step(Dynamics.Airborne, Input.bGrounded ? 0.0 : 1.0, AirborneFrequency, DeltaTime);
+
+	// Tronco dobrado: da pelve à base do pescoço, na pose que chegou.
+	const int32 TopSlot = !Rig.Neck.IsEmpty() ? Rig.Neck[0] : (Rig.Head != INDEX_NONE ? Rig.Head : Rig.Spine.Last());
+	const double TrunkPitch = GetForwardPitch(Evaluation.Chain[TopSlot].GetLocation() - Evaluation.Chain[Rig.Pelvis].GetLocation(), Evaluation.Axes);
+	const double FastAlpha = FMath::Clamp(static_cast<double>(Input.Speed) / FMath::Max(1.0, static_cast<double>(Posture.FastSpeed)), 0.0, 1.0);
+	const double Comfort = FMath::Lerp(static_cast<double>(Posture.ComfortPitchSlow), static_cast<double>(Posture.ComfortPitchFast), FastAlpha);
+	const double Correction = FMath::Clamp((TrunkPitch - Comfort) * Posture.ExcessRemoval, 0.0, static_cast<double>(Posture.MaxCorrection));
+	Step(Dynamics.Posture, Correction, PostureFrequency, DeltaTime);
+
+	// Quem acelera para um lado se inclina para ele: numa curva, isso é para dentro. No ar não há apoio que gere a aceleração.
+	const double LateralTarget = Input.bGrounded
+		? GetLeanAngle(static_cast<float>(Input.LocalAcceleration.Y), Lean.LateralScale, Lean.MaxLateral, Lean.MaxLateral) : 0.0;
+	const double ForwardTarget = Input.bGrounded
+		? GetLeanAngle(static_cast<float>(Input.LocalAcceleration.X), Lean.LongitudinalScale, Lean.MaxBackward, Lean.MaxForward) : 0.0;
+	Step(Dynamics.LeanLateral, LateralTarget, Lean.Frequency, DeltaTime);
+	Step(Dynamics.LeanForward, ForwardTarget, Lean.Frequency, DeltaTime);
+	Step(Dynamics.ShoulderLateral, LateralTarget, Secondary.ShoulderFrequency, DeltaTime);
+
+	// Positivo = para a direita, então o apoio no pé esquerdo puxa para o negativo.
+	const double WalkAlpha = 1.0 - FMath::SmoothStep(WeightShiftFadeStart, WeightShiftFadeEnd, static_cast<double>(Input.Speed));
+	const double Support = Input.bGrounded ? Evaluation.Legs[1].Contact - Evaluation.Legs[0].Contact : 0.0;
+	Step(Dynamics.WeightShift, Support * WalkAlpha * PelvisSettings.WeightShift, WeightShiftFrequency, DeltaTime);
+
+	// Perto de 180 graus o lado é indefinido e o sinal troca a cada quadro: a cabeça espera o corpo escolher.
+	const double Facing = Input.DesiredFacingDelta;
+	const double Lead = FMath::Clamp(Facing * Secondary.HeadLead, -static_cast<double>(Secondary.MaxHeadLead), static_cast<double>(Secondary.MaxHeadLead));
+	Step(Dynamics.HeadLead, Lead * (1.0 - FMath::SmoothStep(140.0, 175.0, FMath::Abs(Facing))), Secondary.LeadFrequency, DeltaTime);
+
+	Dynamics.IdleCycles += FMath::Clamp(static_cast<double>(Input.IdleTime - Dynamics.LastIdleTime), 0.0, MaxDeltaTime)
+		/ FMath::Max(1.0, static_cast<double>(IdleMotion.SwayPeriod));
+	Dynamics.LastIdleTime = Input.IdleTime;
+}
+
+void FAnimNode_HMBodyMechanics::ApplyTrunk(FEvaluation& Evaluation)
+{
+	using namespace HumanMotion::BodyMechanics;
+	using namespace HumanMotion::BodyMechanicsNodePrivate;
+
+	FPoseChain& Chain = Evaluation.Chain;
+	const FBodyFrame& Axes = Evaluation.Axes;
+	const double GlobalWeight = Input.Weight;
+	const double Grounded = 1.0 - FMath::Clamp(Dynamics.Airborne.Value, 0.0, 1.0);
+
+	// Os efeitos se somam por osso, na convenção de FBodyFrame::MakeTurn, e cada osso gira uma vez só.
+	TArray<FVector, TInlineAllocator<FPoseChain::MaxBones>> Turns;
+	Turns.SetNumZeroed(Chain.Num());
+	const auto Spread = [&Turns](TConstArrayView<int32> Slots, const FVector& Total)
+	{
+		for (const int32 Slot : Slots)
+		{
+			Turns[Slot] += Total / Slots.Num();
+		}
+	};
+	const auto TurnGaze = [this, &Turns, &Spread](const FVector& Total)
+	{
+		const double InNeck = Rig.Neck.IsEmpty() ? 0.0 : (Rig.Head == INDEX_NONE ? 1.0 : NeckShare);
+		Spread(Rig.Neck, Total * InNeck);
+		if (Rig.Head != INDEX_NONE)
+		{
+			Turns[Rig.Head] += Total * (1.0 - InNeck);
+		}
+	};
+	const auto TurnBone = [&Turns](int32 Slot, const FVector& Turn)
+	{
+		if (Slot != INDEX_NONE)
+		{
+			Turns[Slot] += Turn;
+		}
+	};
+	const TConstArrayView<int32> Column = Rig.Spine;
+	const TConstArrayView<int32> Thorax = Column.Right(2);
+	const TConstArrayView<int32> Lumbar = Column.Left(2);
+
+	// 1. Postura. Mais nas vértebras do meio: concentrar o giro numa ponta quebraria a silhueta na cintura ou na nuca.
+	const double Uprighting = Dynamics.Posture.Value * GlobalWeight * Input.PostureWeight;
+	double ShareSum = 0.0;
+	for (int32 Index = 0; Index < Column.Num(); ++Index)
+	{
+		ShareSum += FMath::Sin(UE_DOUBLE_PI * (Index + 1) / (Column.Num() + 1));
+	}
+	for (int32 Index = 0; Index < Column.Num(); ++Index)
+	{
+		Turns[Column[Index]].Y -= Uprighting * FMath::Sin(UE_DOUBLE_PI * (Index + 1) / (Column.Num() + 1)) / ShareSum;
+	}
+	TurnGaze(FVector(0.0, Uprighting * PostureGazeShare, 0.0));
+
+	// 2. Inclinação: pelve, coluna e, atrasados, os ombros.
+	const double LeanWeight = GlobalWeight * Input.LeanWeight;
+	const FVector Leaning(Dynamics.LeanLateral.Value * LeanWeight, Dynamics.LeanForward.Value * LeanWeight, 0.0);
+	const FVector ShoulderDelay((Dynamics.ShoulderLateral.Value - Dynamics.LeanLateral.Value) * LeanWeight * Input.SecondaryWeight * Secondary.ShoulderLag, 0.0, 0.0);
+	TurnBone(Rig.Pelvis, Leaning * Lean.PelvisShare);
+	Spread(Column, Leaning * (1.0 - Lean.PelvisShare));
+	Spread(Thorax, ShoulderDelay);
+	TurnGaze((Leaning + ShoulderDelay) * -LeanGazeShare);
+	double Sideways = Leaning.X * Lean.PelvisShiftPerDegree;
+
+	// 3. Contrarrotação. Girar +θ em torno de Up vira o corpo para a direita e leva o quadril direito (+Right) a -θ·Forward, para TRÁS,
+	// e o esquerdo para a frente. A fase é positiva com o pé esquerdo à frente, quando é o quadril esquerdo que deve avançar: a pelve
+	// gira +HipYaw·fase. Com o pé direito à frente a fase é negativa e avança o direito. O tórax termina em -ThoraxYaw·fase, então a
+	// coluna, montada sobre a pelve, precisa desfazer também o giro dela; a cabeça desfaz o do tórax.
+	const double SecondaryWeight = GlobalWeight * Input.SecondaryWeight;
+	const double Stride = GetStridePhase(Evaluation.Legs[0].Entry.End.GetLocation(), Evaluation.Legs[1].Entry.End.GetLocation(),
+		0.5 * (Evaluation.Legs[0].Length + Evaluation.Legs[1].Length), Axes)
+		* FMath::SmoothStep(0.0, CounterRotationSpeed, static_cast<double>(Input.Speed)) * Grounded * SecondaryWeight;
+	TurnBone(Rig.Pelvis, FVector(0.0, 0.0, Secondary.HipYaw * Stride));
+	Spread(Column, FVector(0.0, 0.0, -(Secondary.HipYaw + Secondary.ThoraxYaw) * Stride));
+	TurnGaze(FVector(0.0, 0.0, Secondary.ThoraxYaw * Stride));
+
+	// 4. Transferência de peso.
+	Sideways += Dynamics.WeightShift.Value * GlobalWeight * Input.PelvisWeight;
+
+	// 5. Repouso. Com o peso indo para um lado, o quadril desse lado sobe; o tronco fica a prumo.
+	const double IdleWeight = GlobalWeight * Input.IdleWeight;
+	const double Sway = GetWander(Dynamics.IdleCycles, 1.0) * IdleWeight;
+	const double SwayRoll = Sway * FMath::Min(MaxSwayRoll, IdleMotion.SwayAmplitude * SwayRollPerCm);
+	Sideways += Sway * IdleMotion.SwayAmplitude;
+	TurnBone(Rig.Pelvis, FVector(-SwayRoll, 0.0, 0.0));
+	Spread(Column, FVector(SwayRoll, 0.0, 0.0));
+	const double DriftWeight = IdleMotion.HeadDrift * IdleWeight;
+	TurnGaze(FVector(0.0, 0.4 * GetWander(Dynamics.IdleCycles / 0.83, 1.0), GetWander(Dynamics.IdleCycles / 1.41, 1.0)) * DriftWeight);
+
+	// 6. Respiração. O tórax abre para trás, a lombar devolve metade, e pescoço e cabeça o resto.
+	const double BreathAmplitude = FMath::Lerp(static_cast<double>(Breathing.RestAngle), static_cast<double>(Breathing.EffortAngle), static_cast<double>(Input.Effort))
+		* Breathing.Intensity * GlobalWeight * Input.BreathingWeight;
+	const double Opening = BreathAmplitude * (Input.Breath - RestingBreath);
+	const double Raise = Opening * Breathing.ClavicleShare;
+	const FVector ThoraxTurn(0.0, -Opening * (1.0 - LumbarShare), 0.0);
+	Spread(Thorax, FVector(0.0, -Opening, 0.0));
+	Spread(Lumbar, FVector(0.0, Opening * LumbarShare, 0.0));
+	TurnGaze(-ThoraxTurn);
+	// Erguer o ombro é inclinar a clavícula para o lado oposto. O braço pendura do ombro: desfaz parte do giro que herdaria.
+	const FVector LeftRaise(Raise, 0.0, 0.0);
+	TurnBone(Rig.LeftArm.Extra, LeftRaise);
+	TurnBone(Rig.RightArm.Extra, -LeftRaise);
+	TurnBone(Rig.LeftArm.Upper, ((Rig.LeftArm.Extra != INDEX_NONE ? LeftRaise : FVector::ZeroVector) + ThoraxTurn) * -ArmCompensation);
+	TurnBone(Rig.RightArm.Upper, ((Rig.RightArm.Extra != INDEX_NONE ? -LeftRaise : FVector::ZeroVector) + ThoraxTurn) * -ArmCompensation);
+
+	// 7. A cabeça procura o novo rumo antes do corpo. O tórax faz uma parte, e pescoço e cabeça completam o ângulo.
+	const double HeadYaw = Dynamics.HeadLead.Value * SecondaryWeight;
+	Spread(Column, FVector(0.0, 0.0, HeadYaw * Secondary.ChestLeadShare));
+	TurnGaze(FVector(0.0, 0.0, HeadYaw * (1.0 - Secondary.ChestLeadShare)));
+
+	if (FMath::Abs(Sideways) > LocationTolerance)
+	{
+		Chain.Move(Rig.Pelvis, Axes.Right * Sideways);
+		Evaluation.PelvisOffset.Y += Sideways;
+	}
+	for (int32 Slot = 0; Slot < Turns.Num(); ++Slot)
+	{
+		if (!Turns[Slot].IsNearlyZero(AngleTolerance))
+		{
+			Chain.Turn(Slot, Axes.MakeTurn(Turns[Slot]));
+		}
+	}
+
+	LastOutput.LeanLateral = static_cast<float>(Leaning.X);
+	LastOutput.LeanForward = static_cast<float>(Leaning.Y);
+	LastOutput.PostureCorrection = static_cast<float>(Uprighting);
+	LastOutput.BreathingAngle = static_cast<float>(BreathAmplitude);
+}
+
+void FAnimNode_HMBodyMechanics::StabilizeHead(FEvaluation& Evaluation)
+{
+	using namespace HumanMotion::BodyMechanics;
+	using namespace HumanMotion::BodyMechanicsNodePrivate;
+
+	if (Rig.Head == INDEX_NONE)
+	{
+		return;
+	}
+	const FQuat Current = Evaluation.Chain[Rig.Head].GetRotation();
+	if (!Dynamics.bHasHeadReference)
+	{
+		Dynamics.HeadReference = Current;
+		Dynamics.bHasHeadReference = true;
+		return;
+	}
+	Dynamics.HeadReference = FQuat::Slerp(Dynamics.HeadReference, Current, 1.0 - FMath::Exp(-HeadReferenceFrequency * Evaluation.DeltaTime));
+
+	// Só o que oscila rápido e só arfagem e rolagem: o giro em torno da vertical é o olhar mudando de rumo, e fica.
+	const FQuat Difference = (Current * Dynamics.HeadReference.Inverse()).GetShortestArcWith(FQuat::Identity).GetNormalized();
+	FQuat Swing;
+	FQuat Twist;
+	Difference.ToSwingTwist(Evaluation.Axes.Up, Swing, Twist);
+	const FVector Oscillation = SoftClamp(FMath::RadiansToDegrees(Swing.GetShortestArcWith(FQuat::Identity).ToRotationVector()), MaxHeadCorrection);
+	const FVector Correction = Oscillation * -(Secondary.HeadStabilization * Input.SecondaryWeight * Input.Weight);
+	if (Correction.IsNearlyZero(AngleTolerance))
+	{
+		return;
+	}
+
+	const double InNeck = Rig.Neck.IsEmpty() ? 0.0 : NeckShare;
+	for (const int32 Slot : Rig.Neck)
+	{
+		Evaluation.Chain.Turn(Slot, FQuat::MakeFromRotationVector(FMath::DegreesToRadians(Correction * (InNeck / Rig.Neck.Num()))));
+	}
+	Evaluation.Chain.Turn(Rig.Head, FQuat::MakeFromRotationVector(FMath::DegreesToRadians(Correction * (1.0 - InNeck))));
+}
+
+void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
+{
+	using namespace HumanMotion::BodyMechanics;
+	using namespace HumanMotion::BodyMechanicsNodePrivate;
+
+	struct FFootGoal
+	{
+		FVector Location = FVector::ZeroVector;
+		FQuat Rotation = FQuat::Identity;
+		double Lift = 0.0;
+		double Slide = 0.0;
+		double Tilt = 0.0;
+		bool bMoved = false;
+	};
+
+	FPoseChain& Chain = Evaluation.Chain;
+	const FVector& Up = Evaluation.Axes.Up;
+	const double FootWeight = Input.Weight * Input.FootWeight;
+	FFootGoal Goals[2];
+	double DropTarget = 0.0;
+
+	for (int32 Side = 0; Side < 2; ++Side)
+	{
+		FEvaluation::FLeg& Leg = Evaluation.Legs[Side];
+		FFootAdjustment Adjustment;
+		if (Leg.Sole->bValid && Input.bGrounded)
+		{
+			Adjustment = GetFootAdjustment(Leg.SolePoints, *Leg.Ground, Leg.Contact, Input.Speed, Feet);
+		}
+		// Quando a própria animação, ou a trava dos pés que vem antes, ergue um pé apoiado, a elevação cede na mesma medida. Deixada para a
+		// mola, ela se somaria à correção que acabou de chegar, e o pé subiria no ar.
+		const double Height = Leg.Sole->bValid ? Evaluation.ComponentToWorld.TransformPosition(Leg.SolePoints.Ball).Z : 0.0;
+		if (Leg.Height->bValid && Leg.Sole->bValid)
+		{
+			const double Rise = (Height - Leg.Height->Value) / FMath::Max(Evaluation.ComponentToWorld.GetScale3D().Z, UE_KINDA_SMALL_NUMBER);
+			Leg.Lift->Value -= GetYieldedLift(Leg.Lift->Value, Adjustment.Lift, Rise, Leg.Contact);
+		}
+		Leg.Height->bValid = Leg.Sole->bValid;
+		Leg.Height->Value = Height;
+		StepFoot(*Leg.Lift, Adjustment.Lift, Feet, Evaluation.DeltaTime);
+		StepFoot(*Leg.Tilt, Adjustment.Tilt, Feet, Evaluation.DeltaTime);
+		Step(*Leg.Slide, Adjustment.Slide, Feet.RaiseFrequency, Evaluation.DeltaTime);
+
+		FFootGoal& Goal = Goals[Side];
+		Goal.Location = Leg.Entry.End.GetLocation();
+		Goal.Rotation = Leg.Entry.End.GetRotation();
+		const double Tilt = Leg.Tilt->Value * FootWeight;
+		if (Leg.Sole->bValid && Tilt > AngleTolerance)
+		{
+			// Em torno do calcanhar. Girar +θ em torno da direita do pé levaria a ponta para baixo.
+			const FVector FootRight = Up ^ (Leg.SolePoints.Toe - Leg.SolePoints.Heel).GetSafeNormal2D(UE_SMALL_NUMBER, Evaluation.Axes.Forward);
+			const FQuat ToeUp(FootRight, -FMath::DegreesToRadians(Tilt));
+			Goal.Location = Leg.SolePoints.Heel + ToeUp.RotateVector(Goal.Location - Leg.SolePoints.Heel);
+			Goal.Rotation = (ToeUp * Goal.Rotation).GetNormalized();
+			Goal.Tilt = Tilt;
+			Goal.bMoved = true;
+		}
+		const double Slide = Leg.Slide->Value * FootWeight;
+		if (Leg.Sole->bValid && FMath::Abs(Slide) > LocationTolerance)
+		{
+			Goal.Slide = Slide;
+			Goal.Location += (Leg.SolePoints.Toe - Leg.SolePoints.Heel).GetSafeNormal2D(UE_SMALL_NUMBER, Evaluation.Axes.Forward) * Slide;
+			Goal.bMoved = true;
+		}
+		const double Lift = Leg.Lift->Value * FootWeight;
+		if (FMath::Abs(Lift) > LocationTolerance)
+		{
+			Goal.Lift = Lift;
+			Goal.Location += Up * Lift;
+			Goal.bMoved = true;
+		}
+
+		// O degrau de baixo está além da perna: a pelve cede só o que falta, e nunca mais do que o pé vai descer.
+		if (Adjustment.Lift < 0.0)
+		{
+			const double Descent = -Adjustment.Lift * FootWeight;
+			const FVector Lowered = Leg.Entry.End.GetLocation() - Up * Descent;
+			const double Missing = GetVerticalExcess(Chain[Leg.Slots->Upper].GetLocation(), Lowered, Leg.Length * DropReach);
+			DropTarget = FMath::Max(DropTarget, FMath::Clamp(Missing, 0.0, Descent));
+		}
+	}
+
+	Step(Dynamics.PelvisDrop, FMath::Min(DropTarget, static_cast<double>(PelvisSettings.MaxDrop)), PelvisSettings.Frequency, Evaluation.DeltaTime);
+	const double Drop = FMath::Max(0.0, Dynamics.PelvisDrop.Value) * Input.Weight * Input.PelvisWeight;
+	if (Drop > LocationTolerance)
+	{
+		Chain.Move(Rig.Pelvis, Up * -Drop);
+		Evaluation.PelvisOffset.Z -= Drop;
+	}
+
+	// Inclinar e deslocar a pelve afasta um quadril do pé. Com a perna quase esticada, o IK puxaria o pé do chão: a pelve desce o
+	// bastante para ele ficar. Sem mola, porque um quadro de atraso já seria um escorregão; a curva suave evita o tranco.
+	double Needs[2] = { 0.0, 0.0 };
+	double Softness = 0.0;
+	for (int32 Side = 0; Side < 2; ++Side)
+	{
+		const FEvaluation::FLeg& Leg = Evaluation.Legs[Side];
+		const FVector Hip = Chain[Leg.Slots->Upper].GetLocation();
+		const FVector EntryHip = Leg.Entry.Upper.GetLocation();
+		const FVector Ankle = Goals[Side].Location - Up * FMath::Min(Goals[Side].Lift, 0.0);
+		const double Reach = FMath::Max(FVector::Dist(EntryHip, Leg.Entry.End.GetLocation()), Leg.Length * HoldReach);
+		const double LegSoftness = 0.5 * FMath::Min(1.0, FVector::Dist(Hip, EntryHip));
+		Needs[Side] = SoftPositive(GetVerticalExcess(Hip, Ankle, Reach), LegSoftness);
+		Softness = FMath::Max(Softness, LegSoftness);
+	}
+	const double Hold = FMath::Min(Needs[0] + SoftPositive(Needs[1] - Needs[0], Softness), MaxHoldDrop);
+	if (Chain.IsTouched(Rig.Pelvis) && Hold > LocationTolerance)
+	{
+		Chain.Move(Rig.Pelvis, Up * -Hold);
+		Evaluation.PelvisOffset.Z -= Hold;
+	}
+
+	for (int32 Side = 0; Side < 2; ++Side)
+	{
+		const FEvaluation::FLeg& Leg = Evaluation.Legs[Side];
+		const FFootGoal& Goal = Goals[Side];
+		if (!Goal.bMoved && !Chain.IsTouched(Leg.Slots->Upper))
+		{
+			continue;
+		}
+		// A perna parte da pose recebida, não da que a pelve arrastou: o joelho não deve herdar o giro do quadril.
+		FLimbPose Limb = Leg.Entry;
+		SolveLimb(Limb, Chain[Leg.Slots->Upper].GetLocation(), Goal.Location, Evaluation.Axes.Forward);
+		Chain.Set(Leg.Slots->Upper, Limb.Upper.GetRotation(), Limb.Upper.GetLocation());
+		Chain.Set(Leg.Slots->Lower, Limb.Lower.GetRotation(), Limb.Lower.GetLocation());
+		Chain.Set(Leg.Slots->End, Goal.Rotation, Limb.End.GetLocation());
+
+		// Só o que a perna alcançou, para a telemetria não relatar um pé no chão que ficou no ar.
+		const double Achieved = Goal.Lift + Limb.End.GetLocation().Z - Goal.Location.Z;
+		(Side == 0 ? LastOutput.LeftFootLift : LastOutput.RightFootLift) = static_cast<float>(Achieved);
+		(Side == 0 ? LastOutput.LeftFootSlide : LastOutput.RightFootSlide) = static_cast<float>(Goal.Slide);
+		(Side == 0 ? LastOutput.LeftFootTilt : LastOutput.RightFootTilt) = static_cast<float>(Goal.Tilt);
+	}
+}
+
+void FAnimNode_HMBodyMechanics::ApplyControls(FEvaluation& Evaluation, bool bPelvis)
+{
+	int32 RotationIndex = 0;
+	for (const FHMResolvedBodyControl& Control : Input.Controls)
+	{
+		const double ControlWeight = static_cast<double>(Input.Weight) * FMath::Min(Control.Weight, 1.0f);
+		for (const TPair<FName, FQuat>& Rotation : Control.BoneRotations)
+		{
+			const int32 Slot = Evaluation.ControlBones[RotationIndex++];
+			if (Slot != INDEX_NONE && (Slot == Rig.Pelvis) == bPelvis)
+			{
+				Evaluation.Chain.Turn(Slot, FQuat::Slerp(FQuat::Identity, Rotation.Value.GetNormalized(), ControlWeight));
+			}
+		}
+		if (!bPelvis && Control.bUseEffector)
+		{
+			ApplyEffector(Evaluation, Control, ControlWeight);
+		}
+	}
+}
+
+void FAnimNode_HMBodyMechanics::ApplyEffector(FEvaluation& Evaluation, const FHMResolvedBodyControl& Control, double ControlWeight) const
+{
+	using namespace HumanMotion::BodyMechanics;
+	using namespace HumanMotion::BodyMechanicsNodePrivate;
+
+	const bool bLeft = Control.Region == EHMBodyRegion::LeftArm || Control.Region == EHMBodyRegion::LeftHand;
+	const bool bRight = Control.Region == EHMBodyRegion::RightArm || Control.Region == EHMBodyRegion::RightHand;
+	const FLimbSlots& Arm = bLeft ? Rig.LeftArm : Rig.RightArm;
+	if ((!bLeft && !bRight) || !Arm.HasChain())
+	{
+		return;
+	}
+
+	FPoseChain& Chain = Evaluation.Chain;
+	const auto ReadArm = [&Chain, &Arm]
+	{
+		FLimbPose Limb;
+		Limb.Upper = Chain[Arm.Upper];
+		Limb.Lower = Chain[Arm.Lower];
+		Limb.End = Chain[Arm.End];
+		return Limb;
+	};
+	// Interpola o lugar da mão, e não as rotações: assim o caminho dela é uma linha, e não o que sobrar da soma de três arcos.
+	const FVector Goal = FMath::Lerp(Chain[Arm.End].GetLocation(), Control.EffectorLocation, ControlWeight);
+	const double Length = ReadArm().GetLength();
+	if (Length < UE_KINDA_SMALL_NUMBER)
+	{
+		return;
+	}
+
+	// Para alcançar longe, o ombro também vai.
+	if (Arm.Extra != INDEX_NONE)
+	{
+		const FVector Clavicle = Chain[Arm.Extra].GetLocation();
+		const FVector RestShoulder = Chain[Arm.Upper].GetLocation();
+		const FVector Turn = FQuat::FindBetweenVectors(RestShoulder - Clavicle, Goal - Clavicle).ToRotationVector();
+		const double Angle = Turn.Size();
+		const double Help = FMath::DegreesToRadians(MaxClavicleHelp) * ControlWeight
+			* FMath::SmoothStep(ClavicleHelpStart, ClavicleHelpFull, FVector::Dist(RestShoulder, Goal) / Length);
+		if (Angle > UE_KINDA_SMALL_NUMBER && Help > UE_KINDA_SMALL_NUMBER)
+		{
+			Chain.Turn(Arm.Extra, FQuat::MakeFromRotationVector(Turn * (FMath::Min(Help, Angle) / Angle)));
+		}
+	}
+
+	// O limite de alcance entra com o peso. Aplicado desde o começo, dobraria de repente um braço que a animação deixou esticado.
+	FLimbPose Limb = ReadArm();
+	const FVector Shoulder = Limb.Upper.GetLocation();
+	const double Distance = FVector::Dist(Shoulder, Goal);
+	const double Limit = Length * ArmReach;
+	const double Unlimited = FMath::Min(Distance, FMath::Max(Limit, FVector::Dist(Shoulder, Limb.End.GetLocation())));
+	const double Reach = FMath::Lerp(Unlimited, GetSoftReach(Distance, Limit * ArmSoftStart, Limit), ControlWeight);
+	const FVector Target = Distance > UE_KINDA_SMALL_NUMBER ? Shoulder + (Goal - Shoulder) * (Reach / Distance) : Goal;
+	const FVector ElbowReserve = -(Evaluation.Axes.Forward + 0.5 * Evaluation.Axes.Up);
+	SolveLimb(Limb, Shoulder, Target, ElbowReserve, Control.ElbowDirection, ControlWeight);
+
+	FQuat HandRotation = Limb.End.GetRotation();
+	if (Control.bUseEffectorRotation)
+	{
+		HandRotation = FQuat::Slerp(HandRotation, Control.EffectorRotation.GetNormalized(), ControlWeight);
+	}
+	Chain.Set(Arm.Upper, Limb.Upper.GetRotation(), Limb.Upper.GetLocation());
+	Chain.Set(Arm.Lower, Limb.Lower.GetRotation(), Limb.Lower.GetLocation());
+	Chain.Set(Arm.End, HandRotation, Limb.End.GetLocation());
+}

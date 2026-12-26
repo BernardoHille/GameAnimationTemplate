@@ -65,7 +65,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Movement")
 	FHMButtonBinding Strafe;
 
-	/** O personagem nasce em modo strafe. */
+	/** O personagem nasce em modo strafe. Só vale para quem não é um ACharacter; dos outros, os testes leem o modo do próprio personagem. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Movement")
 	bool bStartsInStrafe = false;
 
