@@ -7,7 +7,7 @@
 
 class UHMInputProfile;
 
-/** As definições HM_001 a HM_030. */
+/** As definições HM_001 a HM_050. */
 class HUMANMOTIONTESTS_API FHMTestLibrary
 {
 public:
@@ -24,7 +24,11 @@ namespace HumanMotion::Checks
 	FCheck SteadySpeed(FName Step, TFunction<float(const UHMInputProfile&)> Reference, double Tolerance = 0.10);
 	FCheck StopsAtEnd(double MaxSpeed = 5.0);
 	FCheck StaysStill(double MaxDistance = 5.0);
-	FCheck DistanceAtLeast(double Distance);
+	/**
+	 * Com Reference, a distância é a exigida do personagem original, e uma configuração que declara outra velocidade
+	 * responde por ela na mesma proporção. Sem Reference é um comprimento do mapa e vale para todas.
+	 */
+	FCheck DistanceAtLeast(double Distance, TFunction<float(const UHMInputProfile&)> Reference = nullptr);
 	/**
 	 * Direção média do deslocamento no passo, relativa à frente do marcador, em graus (positivo = direita). O primeiro terço
 	 * do passo é descartado: nele o personagem ainda está mudando de direção.
@@ -50,4 +54,62 @@ namespace HumanMotion::Checks
 	FCheck StancePathMedian(double MaxDistance);
 	/** Qualidade: p95 da profundidade da sola abaixo do piso. */
 	FCheck FootPenetrationP95(double MaxDepth);
+}
+
+/** Peças com que HMTestLibrary.cpp e HMTestLibraryPhase2.cpp montam as definições. Não são para uso fora deles. */
+namespace HumanMotion::TestLibraryPrivate
+{
+	using FCheck = FHMTestDefinition::FCheck;
+	using FSampleList = TArray<const FHMFrameSample*>;
+
+	enum class EGait : uint8
+	{
+		Walk,
+		Run,
+		Sprint,
+		Crouch
+	};
+
+	// --- Resultados ---
+	FHMCheckResult MakeCheck(const FString& Name, bool bFunctional, const FString& Expected);
+	FHMCheckResult Decide(FHMCheckResult Out, bool bPassed, const FString& Observed);
+	FHMCheckResult Skip(FHMCheckResult Out, const FString& Reason);
+	FHMCheckResult SkipStep(const FHMCheckResult& Out, FName Step);
+
+	// --- Leitura das amostras ---
+	FSampleList ValidSamples(const FHMTestObservation& Observation);
+	FSampleList SamplesSince(const FSampleList& Samples, double Time);
+	/** Parte final do intervalo coberto pelas amostras, em fração do tempo. */
+	FSampleList TailFraction(const FSampleList& Samples, double Fraction);
+	double MedianOf(const FSampleList& Samples, TFunctionRef<double(const FHMFrameSample&)> Read);
+	/** O executor coloca o personagem voltado para a frente do marcador, e todo teste começa parado. */
+	double MarkerYaw(const FSampleList& Valid);
+
+	// --- Verificações ---
+	/** Confirma que o corpo seguiu o modo de orientação pedido (câmera ou movimento). */
+	FCheck BodyYaw(FName Step, double ExpectedDegrees, double ToleranceDegrees = 15.0);
+	/** Tempo e distância entre soltar a entrada e parar. O limite é funcional e folgado: só acusa quem não freia. */
+	FCheck StopsWithin(double MaxSeconds);
+	/** Giro acumulado da direção da velocidade. Positivo = direita. */
+	FCheck TurnsThrough(FName Step, double ExpectedDegrees, double ToleranceDegrees);
+
+	// --- Construção das definições ---
+	TFunction<float(const UHMInputProfile&)> ForwardSpeed(EGait Gait);
+	FHMTestStep Wait(const TCHAR* Label, float Duration, bool bCrouch = false);
+	/** Solta a direção sem mexer na marcha: quem anda com o modo andar ligado para com ele ligado. */
+	FHMTestStep StopFrom(const TCHAR* Label, float Duration, EGait Gait);
+	/** Direção em graus em relação ao controle: 0 = frente, 90 = direita, 180 = trás. */
+	FHMTestStep Move(const TCHAR* Label, float Duration, double Heading = 0.0, EGait Gait = EGait::Run);
+	FHMTestStep MoveTurning(const TCHAR* Label, float Duration, float ControlYawRate);
+	FHMTestDefinition Define(const TCHAR* Id, const TCHAR* Title, const TCHAR* Marker, bool bStrafe, const TCHAR* Description, const TCHAR* Expected);
+	/**
+	 * Integridade e qualidade, comuns a todos os testes. O deslocamento por apoio fica de fora quando o personagem passa o
+	 * teste parado: um único apoio de vários segundos acumula ruído e não é comparável a uma passada.
+	 */
+	void AddCommonChecks(FHMTestDefinition& Test, bool bHasSteps = true);
+
+	/** HM_031 a HM_045, HM_049 e HM_050. */
+	void AddLocomotionPhase2Tests(TArray<FHMTestDefinition>& Tests);
+	/** HM_046 a HM_048. */
+	void AddBodyControlTests(TArray<FHMTestDefinition>& Tests);
 }

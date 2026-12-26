@@ -13,10 +13,14 @@ class AActor;
 class APawn;
 class APlayerController;
 class FHMPerformanceRecorder;
+class FJsonObject;
 class UEnhancedInputLocalPlayerSubsystem;
+class UHMBodyControlComponent;
+class UHMCharacterLocomotionProfile;
 class UHMCharacterTelemetryComponent;
 class UHMDebugDrawComponent;
 class UHMInputProfile;
+class UHMLocomotionComponent;
 class UInputAction;
 struct FHMButtonBinding;
 struct FInputActionValue;
@@ -45,6 +49,14 @@ struct HUMANMOTIONTESTS_API FHMBenchmarkArm
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
 	bool bHUD = false;
+
+	/** Perfil de locomoção, pelo ProfileName. Vazio = o que o personagem traz. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
+	FName LocomotionProfile;
+
+	/** Funcionalidades ligadas (bit = valor de EHMLocomotionFeature). -1 = as que o personagem traz. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
+	int32 FeatureMask = -1;
 };
 
 USTRUCT(BlueprintType)
@@ -79,6 +91,17 @@ struct HUMANMOTIONTESTS_API FHMBenchmarkOptions
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
 	FString Name = TEXT("overhead");
+
+	/**
+	 * Personagens em cena, iguais em todas as configurações: o do jogador e Characters - 1 cópias da mesma classe, conduzidas
+	 * por AIController com o mesmo estímulo. O custo por personagem sai da diferença entre benchmarks com totais diferentes.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark", meta = (ClampMin = "1", ClampMax = "25"))
+	int32 Characters = 1;
+
+	/** Corpo voltado para a câmera em todas as configurações. false = voltado para o movimento. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Benchmark")
+	bool bStrafe = false;
 };
 
 /**
@@ -188,12 +211,33 @@ private:
 	void ApplyControlRotation() const;
 	void EnsureTelemetryHost();
 
+	// --- Locomoção e controle corporal do personagem ---
+	/** Aplica o perfil e a máscara das opções e confere se o personagem tem os componentes que o teste exige. */
+	bool ConfigurePawn(EHMExecutionStatus& OutStatus, FString& OutError);
+	/** Perfil vazio e máscara -1 devolvem o que o personagem trazia ao nascer. Falso se ele não tem o que foi pedido. */
+	bool ApplyLocomotion(UHMLocomotionComponent* Locomotion, FName Profile, int32 Mask) const;
+	bool IsLocomotionApplied(const UHMLocomotionComponent& Locomotion, FName Profile, int32 Mask) const;
+	/** Cansaço, molas e pedidos de controle não podem passar de uma medição para a seguinte. */
+	void ResetPawnDynamics() const;
+	/** Perfil de entrada com as velocidades que o perfil de locomoção em vigor declara. É o próprio InputProfile se ele não as muda. */
+	UHMInputProfile* MakeDeclaredInput();
+
 	// --- Teste ---
 	void BeginSettling();
 	void BeginRunning();
 	void TickRunning(float DeltaTime);
 	void BeginStep(int32 Index);
+	/** Registra a velocidade declarada e a duração do passo que começa e, em percurso fixo, a distância a cobrir. */
+	void BeginPace(const FHMTestStep& Step);
 	void ApplyStep(const FHMTestStep& Step);
+	void ApplyBodyAction(const FHMTestStep& Step);
+	/** Guarda os pesos de cada pedido junto com a amostra do mesmo quadro. */
+	void RecordBodyControls(const FHMFrameSample& Sample);
+	void ReleaseBodyControls();
+	/** Duração efetiva dos passos já iniciados e a definida para os demais. */
+	double GetPlannedDuration() const;
+	/** Verdadeiro se o teste fica parado tempo bastante para o perfil tocar uma variação de repouso. */
+	bool ExpectsIdleBreaks() const;
 	void BeginFinishing();
 	void TickFinishing(float DeltaTime);
 	void Finish();
@@ -225,8 +269,16 @@ private:
 	void TickBenchmark(float DeltaTime);
 	void ShuffleArms();
 	void ApplyArm();
-	void ConfigureArm(const FHMBenchmarkArm& Arm);
+	/** Falso se a configuração é impossível para o personagem; o benchmark já terá sido abortado. */
+	bool ConfigureArm(const FHMBenchmarkArm& Arm);
 	bool IsArmApplied(const FHMBenchmarkArm& Arm) const;
+	/** Cria as cópias que faltam para ActiveBenchmark.Characters, em formação ao redor do ponto de partida. */
+	bool SpawnCopies(FString& OutError);
+	void DestroyCopies();
+	bool PlaceCopies() const;
+	void DriveCopies() const;
+	/** Leva o personagem e as cópias ao modo de rotação do benchmark: o de nascimento varia entre as classes. Devolve se todos já estão nele. */
+	bool AlignBenchmarkFacing(float DeltaTime);
 	/** O HUD exige coleta: com ele visível, o nível efetivo nunca é Off. */
 	EHMTelemetryLevel GetEffectiveLevel(const FHMBenchmarkArm& Arm) const;
 	UHMCharacterTelemetryComponent* GetArmTelemetry(const FHMBenchmarkArm& Arm) const;
@@ -255,6 +307,26 @@ private:
 
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<const UInputAction>> HeldActions;
+
+	/** Velocidades com que as verificações julgam o teste. É InputProfile ou uma cópia transitória dele. */
+	UPROPERTY(Transient)
+	TObjectPtr<UHMInputProfile> DeclaredInput;
+
+	/** As do passo atual: só diferem de DeclaredInput depois que um passo troca o perfil. */
+	UPROPERTY(Transient)
+	TObjectPtr<UHMInputProfile> StepInput;
+
+	/** Perfil com que o personagem nasceu. */
+	UPROPERTY(Transient)
+	TObjectPtr<UHMCharacterLocomotionProfile> PawnProfile;
+
+	/** Solicitantes dos pedidos de controle corporal, pelo rótulo do pedido. */
+	UPROPERTY(Transient)
+	TMap<FName, TObjectPtr<AActor>> BodyRequesters;
+
+	/** Cópias do personagem nos benchmarks com mais de um. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<APawn>> Copies;
 
 	// Propriedades para que o coletor de lixo não descarregue as classes de personagem indicadas.
 	UPROPERTY(Transient)
@@ -300,6 +372,39 @@ private:
 	bool bSprinting = false;
 	bool bCrouching = false;
 	bool bStrafing = false;
+	double FacingTime = 0.0;
+	double FacingWait = 0.0;
+
+	/** Um por passo iniciado. */
+	TArray<FHMStepPace> StepPaces;
+	FVector StepOrigin = FVector::ZeroVector;
+	/** Distância horizontal que encerra o passo atual antes do tempo. 0 = o passo vai até o fim da duração. cm. */
+	double StepRoute = 0.0;
+
+	/** O que ficou em vigor no personagem depois de ConfigurePawn. */
+	struct FAppliedLocomotion
+	{
+		bool bPresent = false;
+		bool bPassthrough = true;
+		FName Profile;
+		int32 FeatureMask = -1;
+		/** Resumo dos valores do perfil: distingue execuções feitas antes e depois de um ajuste no asset. Só nos testes. */
+		FString Digest;
+	};
+	/** Lê do componente, e não do que foi pedido a ele. */
+	static FAppliedLocomotion ReadLocomotion(const UHMLocomotionComponent* Locomotion);
+	/** Não escreve nada para um personagem sem o componente: o resultado do original continua com o formato de sempre. */
+	static void WriteLocomotion(const FAppliedLocomotion& Locomotion, FJsonObject& Json);
+
+	FAppliedLocomotion AppliedLocomotion;
+	TWeakObjectPtr<UHMLocomotionComponent> PawnLocomotion;
+	TWeakObjectPtr<UHMBodyControlComponent> PawnBodyControl;
+	int32 PawnFeatureMask = -1;
+
+	TMap<FName, FHMBodyControlHandle> BodyHandles;
+	TArray<FHMBodyActionRecord> BodyActions;
+	TArray<FHMBodyControlSample> BodySamples;
+	FDelegateHandle BodySampleHandle;
 
 	uint64 LastButtonTick = 0;
 	TMap<TWeakObjectPtr<const UInputAction>, uint64> LastPressTick;
@@ -343,6 +448,7 @@ private:
 		EHMTelemetryLevel Level = EHMTelemetryLevel::Off;
 		bool bHUD = false;
 		bool bDebugDraw = false;
+		FAppliedLocomotion Locomotion;
 	};
 	TArray<FAppliedArm> AppliedArms;
 	UE::Tasks::TTask<bool> BenchmarkTask;

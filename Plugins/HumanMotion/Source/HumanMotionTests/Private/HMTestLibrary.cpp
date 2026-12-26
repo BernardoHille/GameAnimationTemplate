@@ -10,9 +10,6 @@
 
 namespace HumanMotion::TestLibraryPrivate
 {
-	using FCheck = FHMTestDefinition::FCheck;
-	using FSampleList = TArray<const FHMFrameSample*>;
-
 	/**
 	 * Limites de qualidade EXPERIMENTAIS. São pontos de partida escolhidos a partir da auditoria do template, não valores
 	 * validados por revisão artística nem por captura de movimento. Excedê-los nunca reprova um teste: o resultado passa a
@@ -91,7 +88,6 @@ namespace HumanMotion::TestLibraryPrivate
 		return Samples.FilterByPredicate([Time](const FHMFrameSample* Sample) { return Sample->Time >= Time; });
 	}
 
-	/** Parte final do intervalo coberto pelas amostras, em fração do tempo. */
 	FSampleList TailFraction(const FSampleList& Samples, double Fraction)
 	{
 		if (Samples.IsEmpty())
@@ -129,7 +125,6 @@ namespace HumanMotion::TestLibraryPrivate
 		return Total;
 	}
 
-	/** O executor coloca o personagem voltado para a frente do marcador, e todo teste começa parado. */
 	double MarkerYaw(const FSampleList& Valid)
 	{
 		return Valid[0]->ActorRotation.Yaw;
@@ -182,8 +177,7 @@ namespace HumanMotion::TestLibraryPrivate
 
 	// --- Verificações usadas só por estas definições ---
 
-	/** Confirma que o corpo seguiu o modo de orientação pedido (câmera ou movimento). */
-	FCheck BodyYaw(FName Step, double ExpectedDegrees, double ToleranceDegrees = 15.0)
+	FCheck BodyYaw(FName Step, double ExpectedDegrees, double ToleranceDegrees)
 	{
 		return [Step, ExpectedDegrees, ToleranceDegrees](const FHMTestObservation& Observation) -> FHMCheckResult
 		{
@@ -204,7 +198,6 @@ namespace HumanMotion::TestLibraryPrivate
 		};
 	}
 
-	/** Tempo e distância entre soltar a entrada e parar. O limite é funcional e folgado: só acusa quem não freia. */
 	FCheck StopsWithin(double MaxSeconds)
 	{
 		return [MaxSeconds](const FHMTestObservation& Observation) -> FHMCheckResult
@@ -264,7 +257,6 @@ namespace HumanMotion::TestLibraryPrivate
 		};
 	}
 
-	/** Giro acumulado da direção da velocidade. Positivo = direita. */
 	FCheck TurnsThrough(FName Step, double ExpectedDegrees, double ToleranceDegrees)
 	{
 		return [Step, ExpectedDegrees, ToleranceDegrees](const FHMTestObservation& Observation) -> FHMCheckResult
@@ -297,14 +289,6 @@ namespace HumanMotion::TestLibraryPrivate
 	}
 
 	// --- Construção das definições ---
-
-	enum class EGait : uint8
-	{
-		Walk,
-		Run,
-		Sprint,
-		Crouch
-	};
 
 	TFunction<float(const UHMInputProfile&)> ForwardSpeed(EGait Gait)
 	{
@@ -351,7 +335,7 @@ namespace HumanMotion::TestLibraryPrivate
 		}
 	}
 
-	FHMTestStep Wait(const TCHAR* Label, float Duration, bool bCrouch = false)
+	FHMTestStep Wait(const TCHAR* Label, float Duration, bool bCrouch)
 	{
 		FHMTestStep Out;
 		Out.Label = Label;
@@ -360,7 +344,6 @@ namespace HumanMotion::TestLibraryPrivate
 		return Out;
 	}
 
-	/** Solta a direção sem mexer na marcha: quem anda com o modo andar ligado para com ele ligado. */
 	FHMTestStep StopFrom(const TCHAR* Label, float Duration, EGait Gait)
 	{
 		FHMTestStep Out = Wait(Label, Duration);
@@ -368,8 +351,7 @@ namespace HumanMotion::TestLibraryPrivate
 		return Out;
 	}
 
-	/** Direção em graus em relação ao controle: 0 = frente, 90 = direita, 180 = trás. */
-	FHMTestStep Move(const TCHAR* Label, float Duration, double Heading = 0.0, EGait Gait = EGait::Run)
+	FHMTestStep Move(const TCHAR* Label, float Duration, double Heading, EGait Gait)
 	{
 		FHMTestStep Out = Wait(Label, Duration, Gait == EGait::Crouch);
 		const double Radians = FMath::DegreesToRadians(Heading);
@@ -413,11 +395,7 @@ namespace HumanMotion::TestLibraryPrivate
 		return Out;
 	}
 
-	/**
-	 * Integridade e qualidade, comuns a todos os testes. O deslocamento por apoio fica de fora quando o personagem passa o
-	 * teste parado: um único apoio de vários segundos acumula ruído e não é comparável a uma passada.
-	 */
-	void AddCommonChecks(FHMTestDefinition& Test, bool bHasSteps = true)
+	void AddCommonChecks(FHMTestDefinition& Test, bool bHasSteps)
 	{
 		Test.Checks.Insert(HumanMotion::Checks::DataIntegrity(), 0);
 		Test.Checks.Add(HumanMotion::Checks::FootSlideP95(MaxSlideP95));
@@ -438,7 +416,7 @@ namespace HumanMotion::TestLibraryPrivate
 		Test.Requires = CapabilityOf(Gait);
 		Test.Steps = { Wait(TEXT("Idle"), 0.5f), Move(TEXT("Move"), 6.0f, 0.0, Gait), StopFrom(TEXT("Stop"), 1.5f, Gait) };
 		Test.Checks = { SteadySpeed(TEXT("Move"), ForwardSpeed(Gait)), TravelHeading(TEXT("Move"), 0.0), BodyYaw(TEXT("Move"), 0.0),
-			DistanceAtLeast(MinDistance), BecomesAirborne(false), StopsAtEnd() };
+			DistanceAtLeast(MinDistance, ForwardSpeed(Gait)), BecomesAirborne(false), StopsAtEnd() };
 		AddCommonChecks(Test);
 		return Test;
 	}
@@ -620,6 +598,7 @@ namespace HumanMotion::TestLibraryPrivate
 				TEXT("Sobe a rampa andando, passa a correr no meio dela e para na plataforma do topo."),
 				TEXT("Permanece no chão e chega ao topo sem perder velocidade."));
 			Test.Requires = EHMTestCapability::Walk;
+			Test.bFixedRoute = true;
 			Test.Steps = { Wait(TEXT("Idle"), 0.5f), Move(TEXT("WalkUp"), 3.0f, 0.0, EGait::Walk), Move(TEXT("RunUp"), 1.25f), Wait(TEXT("Stop"), 1.5f) };
 			Test.Checks = { SlopeDuring(TEXT("WalkUp"), 15.0), SlopeDuring(TEXT("RunUp"), 15.0), HeightChange(RampHeight, RampTolerance),
 				SteadySpeed(TEXT("WalkUp"), ForwardSpeed(EGait::Walk)), SteadySpeed(TEXT("RunUp"), ForwardSpeed(EGait::Run)),
@@ -633,6 +612,7 @@ namespace HumanMotion::TestLibraryPrivate
 				TEXT("Desce a rampa andando, passa a correr no meio dela e para no piso plano."),
 				TEXT("Acompanha o piso sem perder contato com o chão."));
 			Test.Requires = EHMTestCapability::Walk;
+			Test.bFixedRoute = true;
 			Test.Steps = { Wait(TEXT("Idle"), 0.5f), Move(TEXT("WalkDown"), 2.5f, 0.0, EGait::Walk), Move(TEXT("RunDown"), 1.25f), Wait(TEXT("Stop"), 1.5f) };
 			Test.Checks = { SlopeDuring(TEXT("WalkDown"), 15.0), SlopeDuring(TEXT("RunDown"), 15.0), HeightChange(-RampHeight, RampTolerance),
 				SteadySpeed(TEXT("WalkDown"), ForwardSpeed(EGait::Walk)), SteadySpeed(TEXT("RunDown"), ForwardSpeed(EGait::Run)),
@@ -658,6 +638,7 @@ namespace HumanMotion::TestLibraryPrivate
 				TEXT("Sobe andando 8 degraus, um patamar e mais 4 degraus de 18 cm."),
 				TEXT("Chega à plataforma do topo sem parar nem sair do chão."));
 			Test.Requires = EHMTestCapability::Walk;
+			Test.bFixedRoute = true;
 			Test.Steps = { Wait(TEXT("Idle"), 0.5f), Move(TEXT("Climb"), 4.7f, 0.0, EGait::Walk), StopFrom(TEXT("Stop"), 1.5f, EGait::Walk) };
 			Test.Checks = { HeightChange(StairHeight, 10.0), SteadySpeed(TEXT("Climb"), ForwardSpeed(EGait::Walk), StairSpeedTolerance),
 				TravelHeading(TEXT("Climb"), 0.0), BecomesAirborne(false), StopsAtEnd() };
@@ -670,6 +651,7 @@ namespace HumanMotion::TestLibraryPrivate
 				TEXT("Desce andando 4 degraus, um patamar e mais 8 degraus de 18 cm."),
 				TEXT("Chega ao piso acompanhando os degraus, sem cair de um para o outro."));
 			Test.Requires = EHMTestCapability::Walk;
+			Test.bFixedRoute = true;
 			Test.Steps = { Wait(TEXT("Idle"), 0.5f), Move(TEXT("Descend"), 3.9f, 0.0, EGait::Walk), StopFrom(TEXT("Stop"), 1.5f, EGait::Walk) };
 			Test.Checks = { HeightChange(-StairHeight, 10.0), SteadySpeed(TEXT("Descend"), ForwardSpeed(EGait::Walk), StairSpeedTolerance),
 				TravelHeading(TEXT("Descend"), 0.0), BecomesAirborne(false), StopsAtEnd() };
@@ -686,6 +668,7 @@ namespace HumanMotion::TestLibraryPrivate
 			FHMTestDefinition Test = Define(TEXT("HM_024"), TEXT("Correr contra a parede"), TEXT("Wall.Front"), false,
 				TEXT("Corre de frente até uma parede plana e continua empurrando por dois segundos."),
 				TEXT("O movimento é bloqueado: o personagem fica encostado, sem atravessar nem escalar."));
+			Test.bFixedRoute = true;
 			Test.Steps = { Wait(TEXT("Idle"), 0.5f), Move(TEXT("Approach"), 1.5f), Move(TEXT("Push"), 2.0f), Wait(TEXT("Stop"), 1.0f) };
 			Test.Checks = { DistanceAtLeast(350.0), BlockedByWall(TEXT("Push"), 25.0), NeverAdvancesBeyond(500.0), PlaysNoMontage(), BecomesAirborne(false), StopsAtEnd() };
 			AddCommonChecks(Test);
@@ -695,6 +678,7 @@ namespace HumanMotion::TestLibraryPrivate
 			FHMTestDefinition Test = Define(TEXT("HM_025"), TEXT("Aproximação de obstáculo comum"), TEXT("Obstacle.Generic75"), false,
 				TEXT("Corre de encontro a uma caixa de 75 cm sem suporte a transposição, sem apertar nenhum botão."),
 				TEXT("A colisão comum para o personagem ou o faz deslizar rente à caixa. Nenhuma transposição é acionada."));
+			Test.bFixedRoute = true;
 			Test.Steps = { Wait(TEXT("Idle"), 0.5f), Move(TEXT("Approach"), 1.5f), Move(TEXT("Push"), 1.5f), Wait(TEXT("Stop"), 1.0f) };
 			// O limite é a face da caixa, a 4 m: deslizar para o lado é aceitável, entrar nela não.
 			Test.Checks = { DistanceAtLeast(250.0), NeverAdvancesBeyond(400.0), PlaysNoMontage(), HeightChange(0.0, 3.0), BecomesAirborne(false), StopsAtEnd() };
@@ -753,7 +737,7 @@ namespace HumanMotion::TestLibraryPrivate
 				TEXT("Duas voltas completas correndo, com a câmera girando para a direita a velocidade constante."),
 				TEXT("Mantém a velocidade de corrida e uma trajetória circular regular."));
 			Test.Steps = { Wait(TEXT("Idle"), 0.5f), MoveTurning(TEXT("Enter"), 0.65f, 75.0f), MoveTurning(TEXT("Circle"), 7.2f, 100.0f), Wait(TEXT("Stop"), 1.5f) };
-			Test.Checks = { SteadySpeed(TEXT("Circle"), ForwardSpeed(EGait::Run)), TurnsThrough(TEXT("Circle"), 720.0, 36.0), DistanceAtLeast(3000.0), BecomesAirborne(false), StopsAtEnd() };
+			Test.Checks = { SteadySpeed(TEXT("Circle"), ForwardSpeed(EGait::Run)), TurnsThrough(TEXT("Circle"), 720.0, 36.0), DistanceAtLeast(3000.0, ForwardSpeed(EGait::Run)), BecomesAirborne(false), StopsAtEnd() };
 			AddCommonChecks(Test);
 			Tests.Add(MoveTemp(Test));
 		}
@@ -777,13 +761,15 @@ namespace HumanMotion::TestLibraryPrivate
 	TArray<FHMTestDefinition> BuildAll()
 	{
 		TArray<FHMTestDefinition> Tests;
-		Tests.Reserve(30);
+		Tests.Reserve(50);
 		AddStraightTests(Tests);
 		AddDirectionTests(Tests);
 		AddCrouchAndJumpTests(Tests);
 		AddSlopeAndStairTests(Tests);
 		AddObstacleTests(Tests);
 		AddCompositeTests(Tests);
+		AddLocomotionPhase2Tests(Tests);
+		AddBodyControlTests(Tests);
 		return Tests;
 	}
 }
@@ -864,14 +850,21 @@ namespace HumanMotion::Checks
 		};
 	}
 
-	FCheck DistanceAtLeast(double Distance)
+	FCheck DistanceAtLeast(double Distance, TFunction<float(const UHMInputProfile&)> Reference)
 	{
-		return [Distance](const FHMTestObservation& Observation) -> FHMCheckResult
+		return [Distance, Reference = MoveTemp(Reference)](const FHMTestObservation& Observation) -> FHMCheckResult
 		{
 			using namespace HumanMotion::TestLibraryPrivate;
+			double Required = Distance;
+			const double OriginalSpeed = Reference && Observation.Original ? Reference(*Observation.Original) : 0.0;
+			const double Speed = OriginalSpeed > 0.0 ? Reference(Observation.Input) : 0.0;
+			if (Speed > 0.0)
+			{
+				Required *= Speed / OriginalSpeed;
+			}
 			const double Travelled = Observation.Summary.Motion.DistanceTravelled;
-			return Decide(MakeCheck(TEXT("Distância percorrida"), true, FString::Printf(TEXT("ao menos %.0f cm"), Distance)),
-				Travelled >= Distance, FString::Printf(TEXT("%.0f cm"), Travelled));
+			return Decide(MakeCheck(TEXT("Distância percorrida"), true, FString::Printf(TEXT("ao menos %.0f cm"), Required)),
+				Travelled >= Required, FString::Printf(TEXT("%.0f cm"), Travelled));
 		};
 	}
 

@@ -365,6 +365,72 @@ namespace HumanMotion::CoreTestsPrivate
 		return Session;
 	}
 
+	/** Valores distintos em cada campo, com os mesmos quadro e tempo da primeira amostra de MakeSession. */
+	FHMProceduralSample MakeProceduralSample()
+	{
+		FHMProceduralSample Sample;
+		Sample.FrameNumber = 42;
+		Sample.Time = 1.25;
+		Sample.FeatureMask = 2045;
+		Sample.ComponentCostMs = 0.25f;
+
+		FHMLocomotionState& State = Sample.State;
+		State.Profile = TEXT("Perfil, leve");
+		State.bPassthrough = false;
+		State.Gait = EHMGait::Sprint;
+		State.InputMagnitude = 0.75f;
+		State.bHasInput = true;
+		State.DesiredSpeed = 650.0f;
+		State.CurrentSpeed = 612.5f;
+		State.LocalAcceleration = FVector(-310.5, 120.25, 4.5);
+		State.TurnRate = 45.5f;
+		State.TurnAngle = -22.5f;
+		State.bGrounded = true;
+		State.bBraking = true;
+		State.PredictedStopDistance = 128.25f;
+		State.BrakingDeceleration = 900.0f;
+		State.bStopMatched = true;
+		State.LastStopDistance = 95.5f;
+		State.LastStopTime = 0.4375f;
+		State.StairAlpha = 0.625f;
+		State.PathSlope = 12.5f;
+		State.Effort = 0.3125f;
+		State.Breath = 0.5625f;
+		State.BreathPeriod = 3.5f;
+		State.IdleTime = 0.125f;
+
+		Sample.bHasBody = true;
+		FHMBodyMechanicsOutput& Body = Sample.Body;
+		Body.LeanLateral = 2.125f;
+		Body.LeanForward = -1.5f;
+		Body.PostureCorrection = 3.25f;
+		Body.PelvisOffset = FVector(0.5, -0.75, -2.5);
+		Body.LeftFootLift = 4.5f;
+		Body.RightFootLift = -1.25f;
+		Body.LeftFootSlide = -5.5f;
+		Body.RightFootSlide = 3.75f;
+		Body.LeftContact = 0.9375f;
+		Body.RightContact = 0.0625f;
+		Body.BreathingAngle = 0.875f;
+		Body.ActiveControls = 2;
+		Body.CostMs = 0.03125f;
+		return Sample;
+	}
+
+	/** A sessão de MakeSession em um personagem com o componente de locomoção; no segundo quadro, sem o nó de pose. */
+	TSharedRef<FHMSessionData> MakeProceduralSession()
+	{
+		const TSharedRef<FHMSessionData> Session = MakeSession();
+		Session->ProceduralSamples.Add(MakeProceduralSample());
+
+		FHMProceduralSample Bare;
+		Bare.FrameNumber = 43;
+		Bare.Time = 1.2625;
+		Bare.State.TurnRate = std::numeric_limits<float>::quiet_NaN();
+		Session->ProceduralSamples.Add(Bare);
+		return Session;
+	}
+
 	/** Cabeçalho do contrato, escrito de forma independente do exportador. */
 	FString GetExpectedFramesHeader()
 	{
@@ -1599,6 +1665,112 @@ bool FHMCoreExportFramesTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreExportProceduralTest, "HumanMotion.Core.Exporter.ProceduralCsv", HumanMotion::CoreTestsPrivate::TestFlags)
+bool FHMCoreExportProceduralTest::RunTest(const FString& Parameters)
+{
+	using namespace HumanMotion::CoreTestsPrivate;
+
+	const TSharedRef<FHMSessionData> Session = MakeProceduralSession();
+	const FCsvTable Table(FHMTelemetryExporter::BuildProceduralCsv(*Session));
+	TestEqualSensitive(TEXT("Cabeçalho do contrato"), FString::Join(Table.Header, TEXT(",")),
+		FString(TEXT("frame,time_s,profile,passthrough,feature_mask,requested_gait,input_magnitude,has_input,target_speed,current_speed,")
+			TEXT("body_accel_forward,body_accel_right,body_accel_up,turn_rate,turn_angle,grounded,braking,predicted_stop_distance,")
+			TEXT("braking_deceleration,stop_matched,last_stop_distance,last_stop_time,stair_alpha,path_slope,effort,breath,")
+			TEXT("breath_period,idle_time,component_cost_ms,lean_lateral,lean_forward,posture_correction,pelvis_offset_forward,")
+			TEXT("pelvis_offset_right,pelvis_offset_up,foot_lift_l,foot_lift_r,node_contact_l,node_contact_r,breathing_angle,")
+			TEXT("active_controls,node_cost_ms,foot_slide_l,foot_slide_r")));
+	if (!TestEqual(TEXT("Uma linha por amostra"), Table.Rows.Num(), 2))
+	{
+		return false;
+	}
+	TestEqual(TEXT("Colunas da linha completa"), Table.Rows[0].Num(), Table.Header.Num());
+	TestEqual(TEXT("Colunas da linha sem o nó de pose"), Table.Rows[1].Num(), Table.Header.Num());
+
+	const FNumberCell Numbers[] =
+	{
+		{ TEXT("passthrough"), 0.0 }, { TEXT("feature_mask"), 2045.0 }, { TEXT("input_magnitude"), 0.75 }, { TEXT("has_input"), 1.0 },
+		{ TEXT("target_speed"), 650.0 }, { TEXT("current_speed"), 612.5 }, { TEXT("body_accel_forward"), -310.5 }, { TEXT("body_accel_right"), 120.25 },
+		{ TEXT("body_accel_up"), 4.5 }, { TEXT("turn_rate"), 45.5 }, { TEXT("turn_angle"), -22.5 }, { TEXT("grounded"), 1.0 }, { TEXT("braking"), 1.0 },
+		{ TEXT("predicted_stop_distance"), 128.25 }, { TEXT("braking_deceleration"), 900.0 }, { TEXT("stop_matched"), 1.0 },
+		{ TEXT("last_stop_distance"), 95.5 }, { TEXT("last_stop_time"), 0.4375 }, { TEXT("stair_alpha"), 0.625 }, { TEXT("path_slope"), 12.5 },
+		{ TEXT("effort"), 0.3125 }, { TEXT("breath"), 0.5625 }, { TEXT("breath_period"), 3.5 }, { TEXT("idle_time"), 0.125 },
+		{ TEXT("component_cost_ms"), 0.25 }, { TEXT("lean_lateral"), 2.125 }, { TEXT("lean_forward"), -1.5 }, { TEXT("posture_correction"), 3.25 },
+		{ TEXT("pelvis_offset_forward"), 0.5 }, { TEXT("pelvis_offset_right"), -0.75 }, { TEXT("pelvis_offset_up"), -2.5 },
+		{ TEXT("foot_lift_l"), 4.5 }, { TEXT("foot_lift_r"), -1.25 }, { TEXT("node_contact_l"), 0.9375 }, { TEXT("node_contact_r"), 0.0625 },
+		{ TEXT("breathing_angle"), 0.875 }, { TEXT("active_controls"), 2.0 }, { TEXT("node_cost_ms"), 0.03125 },
+		{ TEXT("foot_slide_l"), -5.5 }, { TEXT("foot_slide_r"), 3.75 },
+	};
+	for (const FNumberCell& Number : Numbers)
+	{
+		const FString Cell = Table.GetCell(0, Number.Column);
+		if (TestTrue(FString::Printf(TEXT("%s é número: '%s'"), Number.Column, *Cell), Cell.IsNumeric()))
+		{
+			TestNearlyEqual(Number.Column, FCString::Atod(*Cell), Number.Value, 1.0e-4);
+		}
+	}
+	TestEqualSensitive(TEXT("Perfil com vírgula no nome"), Table.GetCell(0, TEXT("profile")), FString(TEXT("Perfil, leve")));
+	TestEqualSensitive(TEXT("Marcha pedida"), Table.GetCell(0, TEXT("requested_gait")), FString(TEXT("Sprint")));
+
+	const TCHAR* const Unavailable[] =
+	{
+		TEXT("profile"), TEXT("turn_rate"), TEXT("last_stop_distance"), TEXT("last_stop_time"), TEXT("breath_period"),
+		TEXT("lean_lateral"), TEXT("lean_forward"), TEXT("posture_correction"), TEXT("pelvis_offset_forward"), TEXT("pelvis_offset_right"),
+		TEXT("pelvis_offset_up"), TEXT("foot_lift_l"), TEXT("foot_lift_r"), TEXT("node_contact_l"), TEXT("node_contact_r"),
+		TEXT("breathing_angle"), TEXT("active_controls"), TEXT("node_cost_ms"), TEXT("foot_slide_l"), TEXT("foot_slide_r"),
+	};
+	for (const TCHAR* Column : Unavailable)
+	{
+		TestEqual(FString::Printf(TEXT("%s indisponível é célula vazia, não zero"), Column), Table.GetCell(1, Column), FString());
+	}
+
+	// O que permite unir os dois arquivos: mesmas chaves, escritas do mesmo jeito, e nenhum outro nome em comum.
+	const FCsvTable Frames(FHMTelemetryExporter::BuildFramesCsv(*Session));
+	for (int32 Row = 0; Row < 2; ++Row)
+	{
+		TestEqualSensitive(TEXT("Quadro igual ao de frames.csv"), Table.GetCell(Row, TEXT("frame")), Frames.GetCell(Row, TEXT("frame")));
+		TestEqualSensitive(TEXT("Tempo igual ao de frames.csv"), Table.GetCell(Row, TEXT("time_s")), Frames.GetCell(Row, TEXT("time_s")));
+	}
+	for (const FString& Column : Table.Header)
+	{
+		if (Column != TEXT("frame") && Column != TEXT("time_s"))
+		{
+			TestFalse(FString::Printf(TEXT("%s não existe em frames.csv"), *Column), Frames.Header.Contains(Column));
+		}
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreExportWithoutProceduralTest, "HumanMotion.Core.Exporter.ProceduralOnlyWithComponent", HumanMotion::CoreTestsPrivate::TestFlags)
+bool FHMCoreExportWithoutProceduralTest::RunTest(const FString& Parameters)
+{
+	using namespace HumanMotion::CoreTestsPrivate;
+
+	const TSharedRef<FHMSessionData> Original = MakeSession();
+	const TSharedRef<FHMSessionData> Procedural = MakeProceduralSession();
+	TestEqual(TEXT("Sem componente, nenhuma linha"), FCsvTable(FHMTelemetryExporter::BuildProceduralCsv(*Original)).Rows.Num(), 0);
+	TestEqualSensitive(TEXT("frames.csv não muda por causa do componente"),
+		FHMTelemetryExporter::BuildFramesCsv(*Procedural), FHMTelemetryExporter::BuildFramesCsv(*Original));
+
+	for (const TSharedRef<FHMSessionData>& Session : { Original, Procedural })
+	{
+		const bool bExpected = !Session->ProceduralSamples.IsEmpty();
+		const FString Id = FHMTelemetryExporter::MakeSessionId(TEXT("CoreProceduralExport"));
+		const FString Directory = FHMTelemetryExporter::GetSessionDirectory(Id);
+		Session->Summary.SessionId = Id;
+		ON_SCOPE_EXIT
+		{
+			IFileManager::Get().DeleteDirectory(*Directory, false, true);
+		};
+
+		FHMTelemetryExporter::ExportAsync(Session);
+		FHMTelemetryExporter::Flush();
+		TestTrue(TEXT("session.json existe"), IFileManager::Get().FileExists(*(Directory / TEXT("session.json"))));
+		TestTrue(bExpected ? TEXT("procedural.csv existe com o componente") : TEXT("procedural.csv não existe sem o componente"),
+			IFileManager::Get().FileExists(*(Directory / TEXT("procedural.csv"))) == bExpected);
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreExportTablesTest, "HumanMotion.Core.Exporter.StancesAndEventsCsv", HumanMotion::CoreTestsPrivate::TestFlags)
 bool FHMCoreExportTablesTest::RunTest(const FString& Parameters)
 {
@@ -1846,7 +2018,8 @@ bool FHMCoreLibraryReferenceTest::RunTest(const FString& Parameters)
 	const FHMSessionSummary Summary;
 	const FHMTestObservation Observation{ Summary, {}, {}, *GetDefault<UHMInputProfile>() };
 	const TArray<FHMTestDefinition>& Tests = FHMTestLibrary::GetAll();
-	TestEqual(TEXT("Testes definidos"), Tests.Num(), 30);
+	constexpr int32 NumTests = 50;
+	TestEqual(TEXT("Testes definidos"), Tests.Num(), NumTests);
 	TSet<FName> Ids;
 	for (const FHMTestDefinition& Test : Tests)
 	{
@@ -1859,6 +2032,11 @@ bool FHMCoreLibraryReferenceTest::RunTest(const FString& Parameters)
 		}
 	}
 	TestEqual(TEXT("Identificadores únicos"), Ids.Num(), Tests.Num());
+	for (int32 Number = 1; Number <= NumTests; ++Number)
+	{
+		const FName Id(*FString::Printf(TEXT("HM_%03d"), Number));
+		TestTrue(FString::Printf(TEXT("%s definido"), *Id.ToString()), Ids.Contains(Id));
+	}
 	return true;
 }
 

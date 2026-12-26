@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "BodyControl/HMBodyControlTypes.h"
 #include "Telemetry/HMTelemetryTypes.h"
 #include "HMTestTypes.generated.h"
 
@@ -13,7 +14,7 @@ enum class EHMExecutionStatus : uint8
 	NotRun,
 	/** Os passos foram aplicados e a telemetria é válida. */
 	Executed,
-	/** O personagem não oferece a entrada necessária. */
+	/** O personagem não oferece a entrada ou o componente necessário. */
 	Unsupported,
 	/** Faltou uma pré-condição externa (mapa, marcador, asset). */
 	Blocked,
@@ -34,6 +35,24 @@ enum class EHMQualityStatus : uint8
 	QualityConcern,
 	/** Uma verificação funcional falhou. A causa (HumanMotion ou template) só é decidida comparando com o original. */
 	FunctionalFailure
+};
+
+/** Ação sobre o controle corporal no início de um passo. Os pedidos são identificados por Body.Label. */
+UENUM(BlueprintType)
+enum class EHMBodyTestAction : uint8
+{
+	None,
+	/** Pede com todos os campos de Body. O solicitante é um ator criado pelo executor, um para cada pedido. */
+	Request,
+	/** O mesmo pedido sem solicitante: tem de ser recusado. */
+	RequestWithoutRequester,
+	/** Devolve o controle com a transição do pedido. */
+	Release,
+	/** Troca a prioridade pela de Body. */
+	SetPriority,
+	/** Destrói o solicitante sem devolver o controle, como um sistema que esquece de fazê-lo. */
+	DestroyRequester,
+	CancelAll
 };
 
 /** Entrada mantida durante um intervalo. Botões "Hold" ficam pressionados; "Toggle" recebem um toque no início. */
@@ -74,6 +93,20 @@ struct HUMANMOTIONTESTS_API FHMTestStep
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
 	bool bTraverse = false;
+
+	/** Magnitude de Move no início (X) e no fim (Y) do passo, interpolada no tempo. 1 = curso total da alavanca. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	FVector2D InputScale = FVector2D(1.0, 1.0);
+
+	/** Troca de perfil de locomoção no início do passo. Vazio = manter. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	FName Profile;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	EHMBodyTestAction BodyAction = EHMBodyTestAction::None;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Step")
+	FHMBodyControlRequest Body;
 };
 
 /** Resultado de uma verificação. */
@@ -115,14 +148,58 @@ struct HUMANMOTIONTESTS_API FHMCheckResult
 	FString Observed;
 };
 
+/** O que o executor aplicou em um passo. Difere da definição quando o perfil declara outras velocidades. */
+struct FHMStepPace
+{
+	FName Label;
+	/** Velocidade para a frente que o personagem declarava no início do passo, na marcha pedida. 0 = sem entrada ou desconhecida. */
+	double DeclaredSpeed = 0.0;
+	/** Duração efetiva. s. */
+	double Duration = 0.0;
+};
+
+/** Pedidos de controle corporal vivos em uma amostra, no mesmo relógio de FHMFrameSample. */
+struct FHMBodyControlSample
+{
+	double Time = 0.0;
+	TArray<FHMBodyControlStatus, TInlineAllocator<4>> Controls;
+
+	const FHMBodyControlStatus* Find(FName Label) const;
+	/** Zero se o pedido não existe: ainda não foi feito, foi recusado ou já terminou. */
+	double WeightOf(FName Label) const;
+};
+
+/** Resposta do componente a uma ação de um passo. */
+struct FHMBodyActionRecord
+{
+	FName Step;
+	EHMBodyTestAction Action = EHMBodyTestAction::None;
+	FName Label;
+	/** Só nos pedidos. */
+	EHMBodyControlResult Result = EHMBodyControlResult::Accepted;
+	/** O pedido foi aceito ou posto em espera; nas demais ações, o componente a atendeu. */
+	bool bSucceeded = false;
+};
+
 /** Dados entregues às verificações. */
 struct FHMTestObservation
 {
 	const FHMSessionSummary& Summary;
 	TConstArrayView<FHMFrameSample> Samples;
 	TConstArrayView<FHMTelemetryEvent> Events;
+	/** Velocidades declaradas pela configuração em teste: as do personagem original ou as do perfil ativo. */
 	const class UHMInputProfile& Input;
 
+	/** Velocidades do personagem original. Nulo = as mesmas de Input. */
+	const class UHMInputProfile* Original = nullptr;
+	TConstArrayView<FHMStepPace> Paces;
+	/** As três seguintes ficam vazias se o personagem não tiver o componente correspondente. */
+	TConstArrayView<FHMProceduralSample> Procedural;
+	TConstArrayView<FHMBodyControlSample> BodyControls;
+	TConstArrayView<FHMBodyActionRecord> BodyActions;
+
+	/** Intervalo do passo na sessão: do início dele ao início do seguinte. Falso se ele não aconteceu. */
+	bool FindStep(FName Label, double& OutStart, double& OutEnd) const;
 	/** Amostras válidas entre o início do passo Label e o início do seguinte. */
 	TArray<const FHMFrameSample*> SamplesInStep(FName Label) const;
 };
@@ -135,7 +212,13 @@ enum class EHMTestCapability : uint8
 	Sprint = 1 << 1,
 	Crouch = 1 << 2,
 	Jump = 1 << 3,
-	Traverse = 1 << 4
+	Traverse = 1 << 4,
+	/** A magnitude da alavanca muda a velocidade: exige um perfil que atue, com a leitura analógica ligada. */
+	Analog = 1 << 5,
+	/** Um UHMLocomotionComponent com um perfil que atue, ou com os perfis que os passos pedem. */
+	LocomotionProfile = 1 << 6,
+	/** Um UHMBodyControlComponent cujos pedidos cheguem à pose. */
+	BodyControl = 1 << 7
 };
 ENUM_CLASS_FLAGS(EHMTestCapability);
 
@@ -150,8 +233,20 @@ struct FHMTestDefinition
 	FString InitialConditions;
 	FString Expected;
 	FName StartMarker;    // AHMLabMarker::MarkerId
+	/** Ajuste do ponto de partida no referencial do marcador. Evita criar um marcador para cada teste. */
+	FTransform StartOffset = FTransform::Identity;
 	/** Orientar o corpo pela câmera. Falso = orientar pelo movimento. */
 	bool bStrafe = false;
+	/**
+	 * O percurso é ditado pelo mapa (rampa, escada, parede). Um perfil mais lento que o original anda até cobrir a mesma
+	 * distância, em vez de parar no meio do caminho por ter o mesmo tempo. Nas velocidades do original nada muda.
+	 */
+	bool bFixedRoute = false;
+	/**
+	 * Com bFixedRoute, o percurso vale também para o original, que senão perde a distância da aceleração e para antes dos outros.
+	 * Desligado nos testes da fase 1, cujas entradas não mudam.
+	 */
+	bool bRouteForAll = false;
 	EHMTestCapability Requires = EHMTestCapability::None;
 	TArray<FHMTestStep> Steps;
 	TArray<FCheck> Checks;
@@ -167,6 +262,14 @@ struct HUMANMOTIONTESTS_API FHMTestOptions
 	/** Vazio = usar o pawn atual do jogador. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")
 	TSubclassOf<APawn> PawnClass;
+
+	/** Perfil de locomoção, pelo ProfileName. Vazio = o que o personagem traz. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")
+	FName LocomotionProfile;
+
+	/** Funcionalidades ligadas (bit = valor de EHMLocomotionFeature). -1 = não mexer. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")
+	int32 FeatureMask = -1;
 
 	/** Nome da configuração nos relatórios. Ex.: A_Original, B_TelemetryOff, C_TelemetryOn. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Options")

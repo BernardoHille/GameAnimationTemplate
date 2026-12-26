@@ -298,6 +298,13 @@ namespace HumanMotion::GameplayTestsPrivate
 		const TArray<FReportedMetric> Metrics = CollectMetrics(Result.Summary);
 		LogMachineLine(Id, Result, Metrics);
 
+		constexpr EHMTestCapability OptionalComponents = EHMTestCapability::Analog | EHMTestCapability::LocomotionProfile | EHMTestCapability::BodyControl;
+		if (Result.Execution == EHMExecutionStatus::Unsupported && EnumHasAnyFlags(Definition.Requires, OptionalComponents))
+		{
+			// O personagem original não tem esses componentes, e não os ter não é defeito dele.
+			Test.AddWarning(FString::Printf(TEXT("%s não se aplica a este personagem: %s"), *Id, *Result.Message));
+			return;
+		}
 		if (Result.Execution != EHMExecutionStatus::Executed)
 		{
 			// Sem execução completa não há métrica que valha a pena mostrar.

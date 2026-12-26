@@ -24,6 +24,7 @@ public class HumanMotionTests : ModuleRules
 			"InputCore",
 			"Json",
 			"LevelEditor",
+			"PoseSearch",
 			"Projects",
 			"RenderCore",
 			"RHI",
