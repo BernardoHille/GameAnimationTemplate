@@ -83,6 +83,8 @@ private:
 
 		bool IsComplete() const { return Interaction.IsValid() && Reach.IsValid() && Awareness.IsValid(); }
 		bool IsBusy() const;
+		/** No ar todo pedido é recusado. */
+		bool IsFalling() const;
 	};
 
 	/** O que aconteceu numa configuração, em todos os blocos e com a preparação deles. */

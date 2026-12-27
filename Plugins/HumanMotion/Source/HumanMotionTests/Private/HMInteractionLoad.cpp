@@ -6,6 +6,7 @@
 #include "Dom/JsonValue.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
+#include "GameFramework/PawnMovementComponent.h"
 #include "HMPerformanceRecorder.h"
 #include "Interaction/HMInteractionComponent.h"
 #include "Interaction/HMInteractionTargetComponent.h"
@@ -44,6 +45,12 @@ namespace HumanMotion::InteractionLoadPrivate
 bool FHMInteractionLoad::FCharacter::IsBusy() const
 {
 	return Interaction->IsBusy() || Reach->IsActive();
+}
+
+bool FHMInteractionLoad::FCharacter::IsFalling() const
+{
+	const UPawnMovementComponent* Movement = Pawn.IsValid() ? Pawn->GetMovementComponent() : nullptr;
+	return Movement && Movement->IsFalling();
 }
 
 bool FHMInteractionLoad::Apply(UWorld& World, const TConstArrayView<APawn*> Pawns, const FTransform& Start, const FHMBenchmarkArm& NewArm, const int32 ArmIndex,
@@ -240,7 +247,8 @@ bool FHMInteractionLoad::KeepReaching(FString& OutError)
 			++Total.Touches;
 		}
 		// Espalhados pelo ciclo: juntos, um quadro teria o custo de todos os braços e o seguinte o de nenhum.
-		if (Time >= CycleSeconds * Index / Characters.Num() && !Character.IsBusy())
+		// Recém-posto no marcador, o corpo ainda cai alguns quadros: sem esperar o pouso, três recusas seguidas derrubariam o benchmark.
+		if (Time >= CycleSeconds * Index / Characters.Num() && !Character.IsBusy() && !Character.IsFalling())
 		{
 			if (Character.Request != 0 && !Character.bTouched)
 			{
