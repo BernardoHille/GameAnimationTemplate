@@ -66,6 +66,9 @@ namespace HumanMotion::ReachMotionPrivate
 	constexpr double FrontClearance = 0.5;
 	/** Quanto a mão que volta por cima de uma borda fica à frente do ombro, relativo ao braço. Atrás dele, só com o cotovelo na altura do ombro. */
 	constexpr double ReturnClearance = 0.2;
+	/** A que distância para fora do ombro, em comprimentos de braço, a mão que volta começa a poder desviar para o lado, e desvia de todo. */
+	constexpr double AsideStart = 0.29;
+	constexpr double AsideFull = 0.39;
 	/** Cosseno entre a vertical e a linha ombro-punho em que os dedos começam a pender e em que pendem de todo. */
 	constexpr double HangStart = 0.6;
 	constexpr double HangFull = 0.95;
@@ -323,9 +326,11 @@ namespace HumanMotion::ReachMotionPrivate
 
 	/**
 	 * Leva o caminho para fora do ombro da própria mão. Quem se inclina leva o ombro para a frente, até onde a mão passaria: ele vai de
-	 * RestShoulder, com a mão em repouso, a EndShoulder, com a mão no alvo, e na volta o tronco se ergue depois da mão.
+	 * RestShoulder, com a mão em repouso, a EndShoulder, com a mão no alvo, e na volta o tronco se ergue depois da mão. Sideways, de 0
+	 * a 1, é quanto o desvio pode ser para o lado, e não só para a frente.
 	 */
-	void KeepOffShoulder(FHandPath& Path, const FVector& End, const FVector& RestShoulder, const FVector& EndShoulder, const FVector& Outward)
+	void KeepOffShoulder(FHandPath& Path, const FVector& End, const FVector& RestShoulder, const FVector& EndShoulder, const FVector& Outward,
+		double Sideways = 1.0)
 	{
 		const double ArmLength = ArmLengthRatio * RestShoulder.Z;
 		const double Radius = FMath::Min3(ShoulderClearance * ArmLength, FVector::Dist(End, EndShoulder), FVector::Dist(End + Path.Span, RestShoulder));
@@ -345,7 +350,8 @@ namespace HumanMotion::ReachMotionPrivate
 				{
 					// Para fora do corpo, e tanto mais para o lado em que a mão já está do ombro. Nunca para trás: ali o braço não passa.
 					const FVector Side = Apart.GetSafeNormal2D();
-					const FVector Direction = (FVector(FMath::Max(Side.X, 0.0), Side.Y, 0.0) + Outward + FVector::ForwardVector * 0.3).GetSafeNormal();
+					const FVector Around = (FVector(FMath::Max(Side.X, 0.0), Side.Y, 0.0) + Outward + FVector::ForwardVector * 0.3).GetSafeNormal();
+					const FVector Direction = FMath::Lerp(FVector::ForwardVector, Around, Sideways).GetSafeNormal();
 					const double Along = Apart | Direction;
 					const double Needed = (FMath::Sqrt(Along * Along + Inside) - Along) / GetInfluence(Shape, Shape.Length * S);
 					if (Needed > Push)
@@ -669,7 +675,10 @@ namespace HumanMotion::Reach
 			Path.Arc += FVector::ForwardVector * LimitPush(Path, Shape, FVector::ForwardVector, FMath::Max(Front - (HandNow.X + Shape.Via.X), 0.0));
 		}
 		KeepInFront(Path, HandNow, ShoulderRest, RelativeHeight);
-		KeepOffShoulder(Path, HandNow, ShoulderRest, ShoulderNow, GetOutward(Hand));
+		// Na volta o braço se dobra e se recolhe. Desviada para o lado, a mão o abriria quase esticado, a não ser que já estivesse ali.
+		const FVector Outward = GetOutward(Hand);
+		const double Aside = ((HandNow - ShoulderNow) | Outward) / FMath::Max(ArmLengthRatio * ShoulderRest.Z, UE_DOUBLE_KINDA_SMALL_NUMBER);
+		KeepOffShoulder(Path, HandNow, ShoulderRest, ShoulderNow, Outward, FMath::SmoothStep(AsideStart, AsideFull, Aside));
 		KeepOffBody(Path, HandNow, ShoulderRest.Z);
 		return Path;
 	}

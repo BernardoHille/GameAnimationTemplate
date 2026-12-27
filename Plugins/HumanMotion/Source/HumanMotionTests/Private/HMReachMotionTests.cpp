@@ -747,6 +747,47 @@ bool FHMCoreRetractInFrontTest::RunTest(const FString&)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreRetractTuckedTest, "HumanMotion.Core.ReachMotion.RetractTucked", HumanMotion::ReachMotionTestsPrivate::TestFlags)
+bool FHMCoreRetractTuckedTest::RunTest(const FString&)
+{
+	using namespace HumanMotion::ReachMotionTestsPrivate;
+
+	// Mão perto do corpo, sobre um tampo entre a cintura e o ombro. Ao soltar, o braço se dobra e volta: não se abre para o lado.
+	const FVector Leans[] = { FVector::ZeroVector, FVector(10.0, 0.0, -2.0), FVector(23.0, 0.0, -3.0) };
+	for (const EHMHand Hand : { EHMHand::Left, EHMHand::Right })
+	{
+		const double Outward = Hand == EHMHand::Left ? -1.0 : 1.0;
+		for (const EReturnRoute Route : { EReturnRoute::Direct, EReturnRoute::InFront, EReturnRoute::OverEdge })
+		{
+			double Widest = -UE_DOUBLE_BIG_NUMBER;
+			FString Where;
+			for (int32 Case = 0; Case < 5 * 6 * 6 * 3; ++Case)
+			{
+				const FVector Lean = Leans[Case / 180];
+				const FVector Wrist(25.0 + 8.0 * (Case % 5), Outward * (-12.0 + 7.0 * (Case / 5 % 6)), 80.0 + 8.0 * (Case / 30 % 6));
+				FReachCase Scene(Hand, FVector(62.0, 0.0, 95.0), FVector::UpVector);
+				Scene.Lean = Lean;
+				Scene.Wrist = FVector(Scene.Arm.Shoulder.X + Wrist.X, Scene.Arm.Shoulder.Y + Wrist.Y, Wrist.Z);
+				Scene.Retract(Route);
+				// Aberto, medido a partir do ombro, além do que a mão já estava ou do que ela pende em repouso.
+				const double Allowed = FMath::Max(Outward * (Wrist.Y - Lean.Y), 10.0);
+				for (int32 Index = 0; Index <= 60; ++Index)
+				{
+					const double S = Index / 60.0;
+					const double Wide = Outward * (Scene.GetWrist(S).Y - Scene.Arm.Shoulder.Y - Lean.Y * S * (2.0 - S)) - Allowed;
+					if (Wide > Widest)
+					{
+						Widest = Wide;
+						Where = FString::Printf(TEXT("mão a %s do ombro, tronco inclinado %.0f cm"), *Wrist.ToCompactString(), Lean.X);
+					}
+				}
+			}
+			TestTrue(FString::Printf(TEXT("Mão %s, volta %d: abre %.1f cm (%s)"), Hand == EHMHand::Left ? TEXT("esquerda") : TEXT("direita"), static_cast<int32>(Route), Widest, *Where), Widest < 14.0);
+		}
+	}
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreReachAroundBodyTest, "HumanMotion.Core.ReachMotion.AroundBody", HumanMotion::ReachMotionTestsPrivate::TestFlags)
 
 bool FHMCoreReachAroundBodyTest::RunTest(const FString&)

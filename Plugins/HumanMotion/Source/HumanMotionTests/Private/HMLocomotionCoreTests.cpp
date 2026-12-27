@@ -1752,7 +1752,12 @@ bool FHMCoreFootAdjustmentTest::RunTest(const FString& Parameters)
 	TestNearlyEqual(TEXT("Mas não o que o piso exige"), GetYieldedLift(18.0, 10.0, 14.0, 1.0), 8.0, 1.0e-6);
 	TestNearlyEqual(TEXT("Em balanço, nada cede"), GetYieldedLift(18.0, 0.0, 14.0, 0.0), 0.0, 1.0e-6);
 	TestNearlyEqual(TEXT("A pose que desce não mexe na elevação"), GetYieldedLift(18.0, 0.0, -5.0, 1.0), 0.0, 1.0e-6);
-	TestNearlyEqual(TEXT("Nem o alcance para baixo"), GetYieldedLift(-4.0, -6.0, 3.0, 1.0), 0.0, 1.0e-6);
+
+	// No degrau abaixo do corpo a trava dos pés, que vem antes, volta a prender o pé na altura do corpo: a sola não pode ir junto.
+	TestNearlyEqual(TEXT("Degrau abaixo: a sola fica no piso"), GetYieldedLift(0.0, -17.0, 14.0, 1.0), 14.0, 1.0e-6);
+	TestNearlyEqual(TEXT("Degrau abaixo: e não passa dele"), GetYieldedLift(-4.0, -6.0, 3.0, 1.0), 2.0, 1.0e-6);
+	TestNearlyEqual(TEXT("Degrau abaixo: o pé que já está nele não desce mais"), GetYieldedLift(-6.0, -6.0, 3.0, 1.0), 0.0, 1.0e-6);
+	TestNearlyEqual(TEXT("Degrau abaixo: em balanço, nada cede"), GetYieldedLift(0.0, -17.0, 14.0, 0.0), 0.0, 1.0e-6);
 
 	Settings.bObstacleClearance = false;
 	const FFootAdjustment Off = GetFootAdjustment(Sole, ToeOnStep, 1.0, 0.0, Settings);

@@ -485,7 +485,7 @@ namespace HumanMotion::BodyMechanics
 	{
 		using namespace HumanMotion::BodyMechanicsSolverPrivate;
 
-		const double Excess = FMath::Max(0.0, Lift - FMath::Max(Needed, 0.0));
+		const double Excess = FMath::Max(0.0, Lift - Needed);
 		return FMath::Clamp(Rise, 0.0, Excess) * FMath::SmoothStep(PlantStart, PlantFull, Contact);
 	}
 }

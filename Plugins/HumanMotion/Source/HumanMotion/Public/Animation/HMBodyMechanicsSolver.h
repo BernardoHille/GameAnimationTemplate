@@ -200,8 +200,8 @@ namespace HumanMotion::BodyMechanics
 	HUMANMOTION_API double GetStepOutLift(double Speed, double Contact, const FHMFootContactSettings& Settings);
 
 	/**
-	 * Quanto da elevação sobra quando a pose recebida sobe sozinha Rise cm com o pé apoiado. A sola fica onde estava, em vez de subir
-	 * com as duas correções somadas. Nunca tira o que o piso ainda exige.
+	 * Quanto a elevação cede quando a pose recebida sobe sozinha Rise cm com o pé apoiado. A sola fica onde estava, em vez de subir com
+	 * as duas correções somadas ou, num degrau abaixo do corpo, de saltar e voltar aos poucos. Nunca passa do que o piso exige.
 	 */
 	HUMANMOTION_API double GetYieldedLift(double Lift, double Needed, double Rise, double Contact);
 
