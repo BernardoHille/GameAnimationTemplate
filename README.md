@@ -1,6 +1,6 @@
 # HumanMotion
 
-Movimento humano realista na Unreal Engine 5.9, sobre o Game Animation Sample da Epic: perfis de locomoção, contato dos pés, mecânica corporal, controle por região do corpo, telemetria e laboratório de testes.
+Movimento humano realista na Unreal Engine 5.9, sobre o Game Animation Sample da Epic: perfis de locomoção, contato dos pés, mecânica corporal, alcance e toque com o corpo inteiro, controle por região do corpo, telemetria e laboratório de testes.
 
 Este repositório contém **apenas código e conteúdo próprios**. O template original da Epic não está incluído e precisa ser instalado à parte.
 
@@ -11,7 +11,7 @@ Antes de melhorar a locomoção é preciso medi-la. As fases 0 e 1 entregaram es
 - um componente C++ que mede o que o personagem realmente fez, depois do AnimGraph e do IK;
 - uma métrica de foot sliding que separa rolamento e pivô naturais de deslizamento;
 - um laboratório em escala real com nove zonas;
-- testes automatizados que conduzem o personagem por Enhanced Input, hoje 50;
+- testes automatizados que conduzem o personagem por Enhanced Input, hoje 119;
 - comparação de desempenho e comportamento entre o personagem original e o derivado.
 
 A fase 2 muda o movimento, sem substituir o Motion Matching e sem tocar em nenhum asset da Epic:
@@ -22,6 +22,14 @@ A fase 2 muda o movimento, sem substituir o Motion Matching e sem tocar em nenhu
 - um árbitro que entrega uma região do corpo, como o braço direito, a outro sistema enquanto o personagem anda.
 
 Cada parte pode ser desligada separadamente. Resultados, limites e revisão visual em [Docs/HumanMotion/Phase2](Docs/HumanMotion/Phase2/PHASE_2_COMPLETION_REPORT.md).
+
+A fase 2.1 corrige a parada que dependia da taxa de quadros e acrescenta um deslocamento que para num ponto exato. O arrasto dos pés nas viradas continua acima da meta. A fase 3 usa esse corpo para tocar o mundo:
+
+- percebe pontos de interação, escolhe um e decide se o alcança, com que mão e com quanto do corpo;
+- dá os passos que faltam, assenta os pés, leva a palma em curva, toca e recolhe;
+- desvia o braço, a mão e a cabeça de obstáculos, recusa com um motivo o que não dá para alcançar e cancela em qualquer etapa.
+
+Ela termina no toque: não pega objetos nem fecha os dedos. Resultados e limites em [Phase2_1](Docs/HumanMotion/Phase2_1/PHASE_2_1_COMPLETION_REPORT.md) e [Phase3](Docs/HumanMotion/Phase3/PHASE_3_COMPLETION_REPORT.md).
 
 ## Requisitos
 
@@ -55,11 +63,11 @@ Detalhes e solução de problemas: [Docs/HumanMotion/01_BuildAndInstallation.md]
 | Caminho | Conteúdo |
 |---|---|
 | `Plugins/HumanMotion` | Núcleo reutilizável. Não referencia conteúdo do template |
-| `Plugins/HumanMotion/Source/HumanMotion` | Runtime: locomoção, mecânica e controle corporal, telemetria, análise, exportação, HUD, operação do laboratório |
+| `Plugins/HumanMotion/Source/HumanMotion` | Runtime: locomoção, mecânica e controle corporal, interação, telemetria, análise, exportação, HUD, operação do laboratório |
 | `Plugins/HumanMotion/Source/HumanMotionAnimGraph` | Versão de editor do nó de pose |
 | `Plugins/HumanMotion/Source/HumanMotionEditor` | Editor: menu e preparação dos índices de Pose Search |
 | `Plugins/HumanMotion/Source/HumanMotionTests` | Testes de unidade, testes de movimento e benchmark |
-| `Plugins/HumanMotionGASP` | Integração com o template: personagem, Animation Blueprints e GameMode derivados, perfis de locomoção e mapa |
+| `Plugins/HumanMotionGASP` | Integração com o template: personagem, Animation Blueprints e GameMode derivados, perfis de locomoção, estilos de alcance e mapa |
 | `Tools` | Compilação, abertura do editor, integridade, construção do laboratório e relatórios |
 | `Docs/HumanMotion` | Documentação técnica |
 

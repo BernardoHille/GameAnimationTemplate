@@ -14,14 +14,16 @@ Framework de movimento humano em Unreal Engine 5.9, construído sobre o Game Ani
 
 | Caminho | Conteúdo |
 |---|---|
-| `Plugins/HumanMotion/Source/HumanMotion` | Runtime: locomoção, mecânica corporal, controle corporal, telemetria, análise, HUD, laboratório |
+| `Plugins/HumanMotion/Source/HumanMotion` | Runtime: locomoção, mecânica corporal, controle corporal, interação, telemetria, análise, HUD, laboratório |
+| `Plugins/HumanMotion/Source/HumanMotion/…/Interaction` | Fase 3: alvos, percepção, avaliador de alcance, posicionamento, trajetória da mão e estados |
 | `Plugins/HumanMotion/Source/HumanMotionAnimGraph` | Versão de editor do nó de pose `HM Body Mechanics` |
 | `Plugins/HumanMotion/Source/HumanMotionEditor` | Menu do editor e índices de Pose Search |
-| `Plugins/HumanMotion/Source/HumanMotionTests` | Testes de unidade, 50 testes de movimento, benchmark |
+| `Plugins/HumanMotion/Source/HumanMotionTests` | Testes de unidade, 119 testes de movimento, relógio sintético, benchmark |
 | `Plugins/HumanMotion/Content` | Malhas, materiais e HUD genéricos. Não referencia `/Game` |
-| `Plugins/HumanMotionGASP` | Integração com o template: personagem, Animation Blueprints, GameMode, perfis de locomoção e mapa |
+| `Plugins/HumanMotionGASP` | Integração com o template: personagem, Animation Blueprints, GameMode, perfis de locomoção, estilos de alcance e mapa |
 | `Tools/Unreal` | Scripts Python que rodam dentro do editor |
-| `Tools/HumanMotion` | Relatórios. Python puro, sem dependências |
+| `Tools/HumanMotion` | Relatórios: `hm_report.py` (geral), `hm_pivots.py` (viradas) e `hm_reach.py` (interação). Python puro, sem dependências |
+| `Docs/HumanMotion/Phase2_1` e `Phase3` | Documentação das fases 2.1 e 3 |
 | `Saved/HumanMotion` | Resultados. Não versionado |
 | `Audit/` | Auditoria do template original. Local, não versionada. Leia também `Audit/ERRATA.md` |
 
@@ -60,7 +62,7 @@ powershell -ExecutionPolicy Bypass -File Tools\Test-PublishSafety.ps1
 Testar os relatórios:
 
 ```powershell
-python -X utf8 Tools\HumanMotion\test_hm_report.py
+foreach ($t in 'report', 'pivots', 'reach') { python -X utf8 "Tools\HumanMotion\test_hm_$t.py" }
 ```
 
 ## Testes
@@ -69,8 +71,8 @@ No editor: **Tools > Session Frontend > Automation**, filtro `HumanMotion`.
 
 | Grupo | O que cobre | Precisa de PIE |
 |---|---|---|
-| `HumanMotion.Core` | Estatística, análise, exportação, contas da locomoção e do corpo | Não |
-| `HumanMotion.Gameplay` | HM_001 a HM_050, com o personagem real | Sim, abre sozinho |
+| `HumanMotion.Core` | Estatística, análise, exportação, contas da locomoção, do corpo e do alcance | Não |
+| `HumanMotion.Gameplay` | HM_001 a HM_119, com o personagem real. A interação é de HM_087 em diante | Sim, abre sozinho |
 
 Pelo MCP: `AutomationTestToolset.AutomationTestToolset`, com `DiscoverTests`, `ListTests`, `RunTests` e `GetTestResults`.
 
@@ -79,6 +81,8 @@ Resultados: `Saved/HumanMotion/Reports/Runs`, uma pasta por processo do editor. 
 Baseline e custo: `Tools/Unreal/run_baseline.py`. Detalhes em `Docs/HumanMotion/05_AutomatedTests.md` e `07_PerformanceBaseline.md`.
 
 Comparar o original com os perfis da fase 2: `run_baseline.start_phase2(3)` no editor e `hm_report.py phase2` depois. Detalhes em `Docs/HumanMotion/Phase2/09_AutomatedTests.md`.
+
+Fases 2.1 e 3, em `Tools/Unreal/run_phase21.py`: `start_comparable`, `start_ablations`, `start_clocks` e `start_rates` medem a locomoção, e `hm_pivots.py` lê as viradas; `start_reach(3)` mede a interação, e `hm_reach.py` a lê. Custo da interação: `run_baseline.start_reach_benchmark()`. Detalhes em `Docs/HumanMotion/Phase3/18_AutomatedTests.md` e `19_Performance.md`.
 
 Uma alteração está pronta quando compila sem avisos, `HumanMotion.Core` passa inteiro, os testes de movimento afetados foram executados e a integridade dos originais foi conferida.
 
@@ -120,6 +124,11 @@ Comentários explicam o porquê, não o quê. Sem pseudocódigo, sem módulo vaz
 - **Pino ligado por *Property Access***: chama a função da classe-pai. Sobrescrevê-la no Animation Blueprint filho não tem efeito.
 - **Editor em segundo plano**: sem foco, o editor cai para 3 quadros por segundo. O executor de testes desliga isso sozinho; um script próprio precisa desligar `bThrottleCPUWhenNotForeground` antes de medir.
 - **Relógio do motor (5.9)**: `FApp::SetUseFixedTimeStep` e similares, chamados dentro do *tick* de um ator, se perdem quando a tarefa termina. Use o `FTSTicker`.
+- **Relógio sintético**: em `start_clocks` e `start_reach`, o jogo recebe quadros de duração escolhida, por mais que a máquina demore. Serve para comportamento, nunca para custo. Não misture os resultados com os de tempo real.
+- **`start_reach`**: por padrão, só o *Realistic* a 60 quadros por segundo, em `Reports/Phase3/C_Realistic_S060`. `configurations` troca o perfil de locomoção, e não o estilo de alcance. No perfil *Original*, HM_087 a HM_119 saem como `Unsupported`.
+- **Agachado**: a fase 3 não o valida. `MoveTo` recusa quem está agachado, e o alcance no lugar não tem teste nessa postura.
+- **Colisão simples**: uma malha sem ela é invisível para a percepção e para o braço, que a atravessa.
+- **`hm_report.py benchmark` com `reach_*`**: não lê os contadores `counter_`. Ver `Phase3/19_Performance.md`.
 
 ## Estado atual
 
@@ -127,4 +136,11 @@ Fases 0 e 1 concluídas e validadas: proteção dos originais, plugins, laborat�
 
 Fase 2 concluída: perfis *Original*, *Realistic* (padrão) e *Responsive*, frenagem e viradas casadas com a animação, pés em degraus, inclinação, respiração e controle por região do corpo. O perfil *Original* não altera nada. Documentação em `Docs/HumanMotion/Phase2/`: comece por `00_ExecutiveSummary.md`; limites em `12_KnownLimitations.md`; próximo passo em `14_NextPhaseRecommendation.md`.
 
-Os perfis e o conjunto de animações são gerados por `Tools/Unreal/build_locomotion.py`. Um valor ajustado à mão no asset se perde na próxima execução: leve-o para o script. Depois de `build_lab.py`, rode `build_locomotion.py` de novo: ele devolve a comparação lado a lado (tecla **G**) ao laboratório.
+Fases 2.1 e 3 concluídas, com limitações. No *Realistic*, nenhuma falha funcional a 60 quadros por segundo; os pés ainda arrastam acima da meta nas viradas e nos passos curtos. No *Responsive*, HM_084 e HM_112 falham, e em HM_117 o braço passa do limite. Ninguém além de revisores de IA avaliou o movimento.
+
+- **2.1**: correção da parada que dependia da taxa de quadros, viradas por faixa de velocidade e `MoveTo`, que anda até um ponto exato. Comece por `Docs/HumanMotion/Phase2_1/PHASE_2_1_COMPLETION_REPORT.md`.
+- **3**: perceber, aproximar-se, tocar com a palma e recolher, com o corpo inteiro. Não pega objetos. Comece por `Docs/HumanMotion/Phase3/PHASE_3_COMPLETION_REPORT.md`; limites em `21_KnownLimitations.md`; próximo passo em `23_NextPhaseRecommendation.md`.
+
+Num documento novo, marque com `[[MEDIR: …]]` o número que ainda não existe. Preencha com a medição da versão final, nunca com a de um ensaio.
+
+Os assets são gerados por scripts de `Tools/Unreal`, nesta ordem: `build_integration.py`, `build_lab.py`, `build_locomotion.py` (perfis e conjunto de animações) e `build_interaction.py` (estilos de alcance e componentes da interação). Um valor ajustado à mão no asset se perde na próxima execução: leve-o para o script. Depois de `build_lab.py`, rode `build_locomotion.py` de novo: ele devolve a comparação lado a lado (tecla **G**) ao laboratório. `build_interaction.py` só precisa rodar de novo se um estilo de alcance mudou.
