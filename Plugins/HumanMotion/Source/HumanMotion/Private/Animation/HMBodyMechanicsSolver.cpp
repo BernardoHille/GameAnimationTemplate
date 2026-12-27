@@ -13,6 +13,9 @@ namespace HumanMotion::BodyMechanicsSolverPrivate
 	/** Quanto o cotovelo de um braço à frente do corpo vai para fora e para baixo, em relação a ir para trás. */
 	constexpr double ElbowOutward = 0.6;
 	constexpr double ElbowDownward = 0.5;
+	/** Extensão da perna em que um pé que desce começa a desacelerar, e a que ele não passa. Em relação ao comprimento. */
+	constexpr double LegSoftStart = 0.95;
+	constexpr double LegReach = 0.985;
 	/** Menor distância entre raiz e ponta, em relação ao comprimento: dobra além disso dobraria o membro sobre si mesmo. */
 	constexpr double MinReachRatio = 0.2;
 
@@ -354,6 +357,17 @@ namespace HumanMotion::BodyMechanics
 	{
 		const double Allowed = FMath::Sqrt(FMath::Max(0.0, FMath::Square(Reach) - FVector::DistSquared2D(Top, Bottom)));
 		return Top.Z - Bottom.Z - Allowed;
+	}
+
+	double GetReachableDescent(const FVector& Hip, const FVector& Ankle, double Descent, double LegLength)
+	{
+		using namespace HumanMotion::BodyMechanicsSolverPrivate;
+
+		// Quem a animação já deixou mais esticado parte de onde está: o limite não pode erguer o pé.
+		const double Current = FVector::Dist(Hip, Ankle);
+		const double Limit = FMath::Max(LegLength * LegReach, Current);
+		const double Reach = GetSoftReach(FVector::Dist(Hip, Ankle - FVector::UpVector * Descent), FMath::Max(LegLength * LegSoftStart, Current), Limit);
+		return FMath::Clamp(-GetVerticalExcess(Hip, Ankle, Reach), 0.0, FMath::Max(Descent, 0.0));
 	}
 
 	double GetWander(double Time, double Period)

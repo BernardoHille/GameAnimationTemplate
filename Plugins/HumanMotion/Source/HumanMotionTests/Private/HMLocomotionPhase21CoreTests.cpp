@@ -409,6 +409,43 @@ bool FHMCoreHeelRiseTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreReachableDescentTest, "HumanMotion.Core.BodyMechanics.ReachableDescent", HumanMotion::Phase21CoreTestsPrivate::TestFlags)
+bool FHMCoreReachableDescentTest::RunTest(const FString& Parameters)
+{
+	using namespace HumanMotion::BodyMechanics;
+
+	// Perna de 84 cm, com o tornozelo um pouco à frente do quadril. O pé desce 0,3 cm por passo, atrás de um degrau 20 cm abaixo.
+	const FVector Hip(0.0, 0.0, 90.0);
+	const FVector Ankle(8.0, 0.0, 16.0);
+	constexpr double Length = 84.0;
+	const auto GetKnee = [&](double Descent)
+	{
+		const double Distance = FMath::Min(FVector::Dist(Hip, Ankle - FVector::UpVector * Descent), Length);
+		return FMath::RadiansToDegrees(2.0 * FMath::Acos(Distance / Length));
+	};
+	double Previous = 0.0;
+	double WorstTurn = 0.0;
+	double WorstHard = 0.0;
+	double Straightest = 180.0;
+	bool bMonotonic = true;
+	for (double Wanted = 0.3; Wanted <= 20.0; Wanted += 0.3)
+	{
+		const double Descent = GetReachableDescent(Hip, Ankle, Wanted, Length);
+		bMonotonic &= Descent >= Previous && Descent <= Wanted;
+		WorstTurn = FMath::Max(WorstTurn, GetKnee(Previous) - GetKnee(Descent));
+		WorstHard = FMath::Max(WorstHard, GetKnee(Wanted - 0.3) - GetKnee(Wanted));
+		Straightest = FMath::Min(Straightest, GetKnee(Descent));
+		Previous = Descent;
+	}
+	TestTrue(TEXT("Desce sempre, e nunca além do pedido"), bMonotonic);
+	TestTrue(FString::Printf(TEXT("O joelho abre até %.1f graus por passo; sem a curva, até %.1f"), WorstTurn, WorstHard), WorstTurn < 3.0 && WorstHard > 6.0);
+	TestTrue(FString::Printf(TEXT("E ainda sobra dobra: %.0f graus"), Straightest), Straightest > 15.0);
+	TestTrue(TEXT("Com folga na perna, desce tudo"), FMath::IsNearlyEqual(GetReachableDescent(Hip, Ankle + FVector(0.0, 0.0, 14.0), 6.0, Length), 6.0, 1.0e-6));
+	TestEqual(TEXT("Perna que a animação já esticou: o pé não sobe"), GetReachableDescent(Hip, FVector(8.0, 0.0, 6.5), 5.0, Length), 0.0, 0.2);
+	TestEqual(TEXT("Nada a descer"), GetReachableDescent(Hip, Ankle, 0.0, Length), 0.0);
+	return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreFootPlantTest, "HumanMotion.Core.BodyMechanics.FootPlant", HumanMotion::Phase21CoreTestsPrivate::TestFlags)
 bool FHMCoreFootPlantTest::RunTest(const FString& Parameters)
 {

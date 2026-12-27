@@ -153,6 +153,12 @@ namespace HumanMotion::BodyMechanics
 	/** Quanto Top precisa descer, na vertical, para ficar a Reach de Bottom. Negativo = há folga. */
 	HUMANMOTION_API double GetVerticalExcess(const FVector& Top, const FVector& Bottom, double Reach);
 
+	/**
+	 * Quanto um pé pode descer dos Descent pedidos sem a perna bater no fim do curso. Perto da perna reta, o último centímetro sozinho vale
+	 * quase vinte graus de joelho: a descida se achata antes dele. Ankle é o tornozelo antes de descer; nunca devolve menos que zero.
+	 */
+	HUMANMOTION_API double GetReachableDescent(const FVector& Hip, const FVector& Ankle, double Descent, double LegLength);
+
 	/** Balanço lento, -1..1, que não se repete em tempo de jogo: a razão entre os períodos das duas ondas é irracional. */
 	HUMANMOTION_API double GetWander(double Time, double Period);
 

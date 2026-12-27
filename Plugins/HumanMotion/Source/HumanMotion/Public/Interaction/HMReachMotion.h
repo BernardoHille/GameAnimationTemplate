@@ -118,11 +118,20 @@ namespace HumanMotion::Reach
 	HUMANMOTION_API bool MakeReachPath(const FHMReachTiming& Timing, EHMHand Hand, const FVector& Shoulder, const FVector& HandStart, const FHMReachGoal& Goal,
 		const FVector& WristGoal, const FVector& EndShoulder, int32 Detour, FHandPath& OutPath);
 
+	enum class EReturnRoute : uint8
+	{
+		/** Desce enquanto recua, sem contar com uma borda rente ao corpo. Só serve se o caminho foi conferido. */
+		Direct,
+		/** Por cima da borda, com a mão à frente do ombro: o cotovelo fica baixo. Só serve se o caminho foi conferido. */
+		InFront,
+		/** Por cima da borda, recuando o que os dedos pedem, mesmo que a mão passe para trás do ombro e o cotovelo suba. */
+		OverEdge
+	};
+
 	/**
 	 * Volta: por um caminho mais baixo e junto ao corpo que o da ida, saindo primeiro pela normal da superfície. Também é percorrido por
-	 * Lerp + GetOffset, com s = 1 em HandNow e s = 0 em HandRest: quem recolhe leva s de 1 a 0. bDirect desce sem contar com uma borda
-	 * rente ao corpo: só serve se o caminho foi conferido.
+	 * Lerp + GetOffset, com s = 1 em HandNow e s = 0 em HandRest: quem recolhe leva s de 1 a 0.
 	 */
 	HUMANMOTION_API FHandPath MakeRetractPath(const FHMReachTiming& Timing, EHMHand Hand, const FVector& ShoulderNow, const FVector& HandNow, const FVector& ShoulderRest,
-		const FVector& HandRest, const FVector& Normal, bool bDirect = false);
+		const FVector& HandRest, const FVector& Normal, EReturnRoute Route = EReturnRoute::OverEdge);
 }

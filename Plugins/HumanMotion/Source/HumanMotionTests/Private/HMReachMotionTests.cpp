@@ -63,9 +63,9 @@ namespace HumanMotion::ReachMotionTestsPrivate
 			return MakeReachPath(Timing, Hand, Arm.Shoulder, Arm.Wrist, Goal, Wrist, Arm.Shoulder + Lean, Detour, Path);
 		}
 
-		void Retract()
+		void Retract(EReturnRoute Route = EReturnRoute::OverEdge)
 		{
-			Path = MakeRetractPath(Timing, Hand, Arm.Shoulder + Lean, Wrist, Arm.Shoulder, Arm.Wrist, Goal.Normal);
+			Path = MakeRetractPath(Timing, Hand, Arm.Shoulder + Lean, Wrist, Arm.Shoulder, Arm.Wrist, Goal.Normal, Route);
 		}
 
 		FVector GetWrist(double S) const
@@ -707,6 +707,42 @@ bool FHMCoreRetractPathTest::RunTest(const FString&)
 		TestTrue(FString::Printf(TEXT("%s: volta mais junto ao corpo (%.1f contra %.1f cm)"), *Where, RetractWidth, ReachWidth), RetractWidth < ReachWidth - 1.0);
 		TestTrue(TEXT("Começa no contato"), Retract.GetWrist(1.0).Equals(Retract.Wrist, 1.0e-9));
 		TestTrue(TEXT("Termina no repouso"), Retract.GetWrist(0.0).Equals(Retract.Arm.Wrist, 1.0e-9));
+	}
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FHMCoreRetractInFrontTest, "HumanMotion.Core.ReachMotion.RetractInFront", HumanMotion::ReachMotionTestsPrivate::TestFlags)
+bool FHMCoreRetractInFrontTest::RunTest(const FString&)
+{
+	using namespace HumanMotion::ReachMotionTestsPrivate;
+
+	// Mão num corrimão, entre a cintura e o cotovelo. Quem a solta não a leva para trás do ombro: ali o cotovelo só cabe levantado.
+	for (const EHMHand Hand : { EHMHand::Left, EHMHand::Right })
+	{
+		for (const double Top : { 85.0, 95.0, 105.0 })
+		{
+			for (const double Depth : { 30.0, 40.0, 50.0 })
+			{
+				FReachCase Scene(Hand, FVector(Depth, Hand == EHMHand::Left ? -22.0 : 22.0, Top), FVector::UpVector);
+				double Rearmost[2] = { UE_DOUBLE_BIG_NUMBER, UE_DOUBLE_BIG_NUMBER };
+				double Highest = -UE_DOUBLE_BIG_NUMBER;
+				for (const EReturnRoute Route : { EReturnRoute::InFront, EReturnRoute::OverEdge })
+				{
+					Scene.Retract(Route);
+					for (int32 Index = 0; Index <= 60; ++Index)
+					{
+						const FVector Wrist = Scene.GetWrist(Index / 60.0);
+						double& Rear = Rearmost[Route == EReturnRoute::InFront ? 0 : 1];
+						// Só enquanto a mão está erguida: em repouso ela pende ao lado do quadril.
+						Rear = Wrist.Z > Scene.Arm.Wrist.Z + 12.0 ? FMath::Min(Rear, Wrist.X - Scene.Arm.Shoulder.X) : Rear;
+						Highest = Route == EReturnRoute::InFront ? FMath::Max(Highest, Wrist.Z - Scene.Wrist.Z) : Highest;
+					}
+				}
+				const FString Where = FString::Printf(TEXT("Corrimão a %.0f cm de altura e %.0f do corpo"), Top, Depth);
+				TestTrue(FString::Printf(TEXT("%s: a mão passa a %.1f cm à frente do ombro; recuando por causa dos dedos, a %.1f"), *Where, Rearmost[0], Rearmost[1]), Rearmost[0] > 0.0 && Rearmost[1] < Rearmost[0]);
+				TestTrue(FString::Printf(TEXT("%s: e ainda se ergue %.1f cm sobre ele"), *Where, Highest), Highest > 5.0);
+			}
+		}
 	}
 	return true;
 }

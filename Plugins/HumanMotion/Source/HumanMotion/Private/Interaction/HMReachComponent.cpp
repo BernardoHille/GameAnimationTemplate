@@ -814,13 +814,14 @@ HumanMotion::Reach::FHandPath UHMReachComponent::PlanReturn(const FVector& Shoul
 
 	const FHMArmGeometry& Rest = Body.GetArm(Status.Hand);
 	const FVector Normal = GetBodyToWorld().InverseTransformVector(Goal.Normal.GetSafeNormal());
-	const auto MakeReturn = [&](bool bDirect)
+	using HumanMotion::Reach::EReturnRoute;
+	const auto MakeReturn = [&](EReturnRoute Route)
 	{
-		return HumanMotion::Reach::MakeRetractPath(GetProfile().Timing, Status.Hand, ShoulderNow, HandNow, Rest.Shoulder, Rest.Wrist, Normal, bDirect);
+		return HumanMotion::Reach::MakeRetractPath(GetProfile().Timing, Status.Hand, ShoulderNow, HandNow, Rest.Shoulder, Rest.Wrist, Normal, Route);
 	};
 	if (!Queries)
 	{
-		return MakeReturn(false);
+		return MakeReturn(EReturnRoute::OverEdge);
 	}
 	// Interrompida no meio, a mão não volta pelo que ainda não percorreu.
 	const double From = FMath::Clamp(HandMove.GetValue(), 0.0, 1.0);
@@ -833,9 +834,9 @@ HumanMotion::Reach::FHandPath UHMReachComponent::PlanReturn(const FVector& Shoul
 			0.0, &bFingersClear, From);
 		return Reason != EHMReachReason::None ? 0 : bFingersClear ? 2 : 1;
 	};
-	// Primeiro os que não erguem o cotovelo: o direto e o da ida, que no fundo de um vão é por onde se entrou.
-	const HumanMotion::Reach::FHandPath Options[] = { MakeReturn(true), Path, MakeReturn(false) };
-	constexpr int32 Safe = 2;
+	// Primeiro os que não erguem o cotovelo. O da ida serve ao fundo de um vão: sai-se por onde se entrou.
+	const HumanMotion::Reach::FHandPath Options[] = { MakeReturn(EReturnRoute::Direct), MakeReturn(EReturnRoute::InFront), Path, MakeReturn(EReturnRoute::OverEdge) };
+	constexpr int32 Safe = UE_ARRAY_COUNT(Options) - 1;
 	int32 Best = Safe;
 	int32 Free = -1;
 	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Options) && Free < 2; ++Index)

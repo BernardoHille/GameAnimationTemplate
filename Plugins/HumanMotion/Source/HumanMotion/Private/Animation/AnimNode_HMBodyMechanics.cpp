@@ -57,7 +57,7 @@ namespace HumanMotion::BodyMechanicsNodePrivate
 	constexpr double MaxSwayRoll = 1.0;
 
 	/** Extensão da perna a partir da qual a pelve cede, em relação ao comprimento. */
-	constexpr double DropReach = 0.98;
+	constexpr double DropReach = 0.965;
 	constexpr double HoldReach = 0.99;
 	constexpr double MaxHoldDrop = 8.0;
 
@@ -1016,6 +1016,12 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 			continue;
 		}
 		const FVector Hip = Chain[Leg.Slots->Upper].GetLocation();
+		if (Goal.Lift < 0.0)
+		{
+			const FVector Ankle = Goal.Location - Up * Goal.Lift;
+			Goal.Lift = -GetReachableDescent(Hip, Ankle, -Goal.Lift, Leg.Length);
+			Goal.Location = Ankle + Up * Goal.Lift;
+		}
 		FTransform Toes;
 		double HeelRise = 0.0;
 		if (Leg.Planted > 0.0 && Leg.Sole->bValid)

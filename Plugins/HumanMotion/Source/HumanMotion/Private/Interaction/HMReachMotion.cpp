@@ -64,6 +64,8 @@ namespace HumanMotion::ReachMotionPrivate
 	constexpr double RetreatFadeEnd = 1.05;
 	/** Quanto a mão que sobe até lá passa à frente do ombro, relativo ao braço. Quem acabou de andar pode tê-la atrás do corpo. */
 	constexpr double FrontClearance = 0.5;
+	/** Quanto a mão que volta por cima de uma borda fica à frente do ombro, relativo ao braço. Atrás dele, só com o cotovelo na altura do ombro. */
+	constexpr double ReturnClearance = 0.2;
 	/** Cosseno entre a vertical e a linha ombro-punho em que os dedos começam a pender e em que pendem de todo. */
 	constexpr double HangStart = 0.6;
 	constexpr double HangFull = 0.95;
@@ -645,7 +647,7 @@ namespace HumanMotion::Reach
 	}
 
 	FHandPath MakeRetractPath(const FHMReachTiming& Timing, EHMHand Hand, const FVector& ShoulderNow, const FVector& HandNow, const FVector& ShoulderRest,
-		const FVector& HandRest, const FVector& Normal, bool bDirect)
+		const FVector& HandRest, const FVector& Normal, EReturnRoute Route)
 	{
 		using namespace HumanMotion::ReachMotionPrivate;
 
@@ -658,8 +660,14 @@ namespace HumanMotion::Reach
 		Path.Arc = GetBodyClearance(Path, GetOutward(Hand)) - FVector::UpVector * (0.5 * GetBulge(Timing, Path));
 		const double RelativeHeight = HandNow.Z / FMath::Max(ShoulderRest.Z, UE_DOUBLE_KINDA_SMALL_NUMBER);
 		const double Lift = GetTableLift(Path, RetractLiftRatio * HandRest.Z, RelativeHeight);
-		const bool bEarly = !bDirect || Path.Normal.Z <= 0.0;
+		const bool bEarly = Route != EReturnRoute::Direct || Path.Normal.Z <= 0.0;
 		KeepOffSurface(Path, bEarly ? Lift : DirectReturnLift * Lift, 0.0, bEarly, RelativeHeight);
+		if (Route == EReturnRoute::InFront)
+		{
+			const FPathShape Shape(Path);
+			const double Front = ShoulderRest.X + ReturnClearance * ArmLengthRatio * ShoulderRest.Z;
+			Path.Arc += FVector::ForwardVector * LimitPush(Path, Shape, FVector::ForwardVector, FMath::Max(Front - (HandNow.X + Shape.Via.X), 0.0));
+		}
 		KeepInFront(Path, HandNow, ShoulderRest, RelativeHeight);
 		KeepOffShoulder(Path, HandNow, ShoulderRest, ShoulderNow, GetOutward(Hand));
 		KeepOffBody(Path, HandNow, ShoulderRest.Z);
