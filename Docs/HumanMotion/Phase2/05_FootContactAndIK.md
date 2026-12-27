@@ -56,11 +56,12 @@ Casos em que erguer o pé seria pior:
 
 | Situação | O que o nó faz |
 |---|---|
-| Pé apoiado com só a ponta ou só o calcanhar dentro do degrau, até 9 cm | O pé sai da quina andando esses centímetros. Entre 9 e 12 cm o recurso some; além disso, o pé está mesmo em cima do degrau e sobe |
+| Pé apoiado com só a ponta ou só o calcanhar dentro do degrau, até 10 cm | O pé sai da quina andando esses centímetros. Quem já está saindo continua até 13 cm. Além disso, o pé está mesmo em cima do degrau e sobe. É uma coisa ou outra: a meio caminho, ele pararia no ar |
 | Rampa lisa | Nenhuma folga: só conta o desnível que a inclinação do piso não explica |
 | Parado diante de um degrau | Nenhuma folga: não há quina a cruzar |
 | A trava do template corrige a altura de um pé apoiado que já estava erguido | A elevação cede na mesma medida, e a sola fica onde estava |
 | Ressalto de mais de 45 cm atrás ou à frente do pé | É parede, ou a beira de uma queda. O pé fica no piso em que está |
+| Ressalto de mais de 26 cm com um vão embaixo (acrescentado na fase 3) | É a tábua de uma estante ou o assento de um banco. O pé passa por baixo |
 
 ## Como o deslizamento é medido
 

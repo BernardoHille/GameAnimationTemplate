@@ -21,7 +21,7 @@ Benchmark sem teto de quadros: 24 blocos, configurações em ordem sorteada dent
 | Personagens | Quadro do original (ms) | Realistic (ms) | Responsive (ms) | Desligado (ms) |
 |---:|---:|---:|---:|---:|
 | 1 | 10,81 | +0,39 (0,32 a 0,48) | +0,15 (0,03 a 0,39) | +0,10 (−0,02 a 0,18) |
-| 5 | 12,38 | +0,59 (0,30 a 0,80) | +0,10 (−0,21 a 0,19) | +0,27 (−0,02 a 0,51) |
+| 5 | 12,37 | +0,59 (0,30 a 0,80) | +0,10 (−0,21 a 0,19) | +0,27 (−0,02 a 0,51) |
 | 10 | 14,19 | +2,31 (1,90 a 2,49) | +0,51 (0,21 a 0,70) | +0,53 (0,35 a 0,89) |
 
 Intervalos que passam por zero não se distinguem de zero nesta medição.

@@ -19,14 +19,24 @@ O projeto parte do Game Animation Sample da Epic, que já oferece uma locomoçã
 | Matriz do que o MCP do Unreal consegue escrever | [06_MCPWriteCapabilities.md](06_MCPWriteCapabilities.md) |
 | Baseline do original e custo da telemetria | [07_PerformanceBaseline.md](07_PerformanceBaseline.md) |
 
+## As fases seguintes
+
+| Fase | O que acrescenta | Comece por |
+|---|---|---|
+| 2 | Perfis de locomoção, frenagem e viradas casadas com a animação, pés em degraus, controle por região do corpo | [00_ExecutiveSummary.md](Phase2/00_ExecutiveSummary.md) |
+| 2.1 | Paradas e viradas revistas, deslocamento até um ponto exato, relógio sintético nos testes | [PHASE_2_1_COMPLETION_REPORT.md](Phase2_1/PHASE_2_1_COMPLETION_REPORT.md) |
+| 3 | Percepção, alcance de corpo inteiro e toque em objetos | [PHASE_3_COMPLETION_REPORT.md](Phase3/PHASE_3_COMPLETION_REPORT.md) |
+
+O relatório de cada fase diz o que foi medido e o que falta. Os documentos numerados desta pasta são das fases 0 e 1.
+
 ## Princípios
 
-1. **Medir antes de mudar.** Nenhum defeito da locomoção original foi corrigido nesta fase; eles estão documentados em [08_KnownIssues.md](08_KnownIssues.md).
+1. **Medir antes de mudar.** Nenhum defeito da locomoção original foi corrigido nas fases 0 e 1; eles estão documentados em [08_KnownIssues.md](08_KnownIssues.md).
 2. **Somente leitura.** A telemetria observa. Desligá-la não altera o movimento.
 3. **Dado ausente é declarado.** Célula vazia no CSV, `null` no JSON e traço no HUD, nunca zero.
 4. **Sem nota de realismo.** As métricas são objetivas; a avaliação artística é humana e fica separada.
 5. **Núcleo independente.** `Plugins/HumanMotion` não conhece o template. Tudo que depende dele está em `Plugins/HumanMotionGASP`.
 
-## Fora do escopo desta fase
+## Fora do escopo das fases 0 e 1
 
-Mudanças na locomoção, novos estilos de caminhada, manipulação de objetos, dedos procedurais, cobertura, armas, combate, inventário, física de equilíbrio, MetaHuman, câmera cinematográfica e migração de projeto.
+Mudanças na locomoção, novos estilos de caminhada, manipulação de objetos, dedos procedurais, cobertura, armas, combate, inventário, física de equilíbrio, MetaHuman, câmera cinematográfica e migração de projeto. As mudanças na locomoção vieram na fase 2; o toque em objetos, sem pegá-los, na fase 3.

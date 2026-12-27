@@ -10,6 +10,8 @@ Um perfil é um Data Asset, `UHMCharacterLocomotionProfile`. Ele guarda tudo que
 
 O Responsive existe também para separar efeitos. Parte do ganho do Realistic vem de andar e correr mais devagar; o que o Responsive melhora não pode ser atribuído à velocidade.
 
+**Fase 2.1.** Os valores deste documento continuam os mesmos. Entraram um parâmetro, `StepOutLift`, e duas propriedades do Animation Blueprint. Alguns parâmetros passaram a agir de outro jeito, e isso está anotado junto de cada tabela. As causas e as medidas estão em [Phase2_1](../Phase2_1/PHASE_2_1_COMPLETION_REPORT.md).
+
 ## Como trocar
 
 | Onde | Como |
@@ -36,6 +38,8 @@ A especificação pede sete faixas. O perfil Realistic as cobre assim:
 | Sprint | 550 a 750 | 585 no Realistic, 700 no Responsive |
 
 No teclado, as três marchas continuam nos controles do template: a corrida é o padrão, a tecla de caminhada alterna e a de sprint se mantém pressionada.
+
+**Fase 2.1.** Com o modo de caminhada ligado, a velocidade cresce até o fim do curso da alavanca. Antes ela já chegava ao máximo em `RunEnter`, o ponto em que começaria uma corrida que esse modo não permite. Sem o modo de caminhada, nada mudou.
 
 ## Parâmetros
 
@@ -113,12 +117,19 @@ Os valores saem de `Tools/Unreal/build_locomotion.py`, que cria os assets. Rodar
 | `StepWait` | Se a entrada é solta a menos que isto do apoio de um pé, a parada só começa com ele no chão, e até lá o corpo mantém a velocidade. Sem isso a busca escolhe uma parada curta demais, já perto do fim, e o pé que pousa é arrastado. (s) | 0,05 | 0 |
 | `GaitStepSettle` | Entre a caminhada e a corrida, a animação só troca depois que o pé que acabou de pousar, ou que pousa dentro de StepWait, passa este tempo no chão. A velocidade muda na hora. Sem isso, a animação que sai leva o pé apoiado para a frente durante a mistura. (s) | 0,14 | 0 |
 
+**Fase 2.1.** `MinMatchScale` não vale mais em qualquer parada. Quem andou até 15 cm desde o repouso freia com a desaceleração da marcha; dali até 45 cm o mínimo desce aos poucos, e só então chega ao valor da tabela. E, se a animação pede menos da metade desse mínimo, a frenagem volta à da marcha: a parada dela está longe demais para casar. O alongamento depois de um toque curto era a causa da falha do HM_033. Ver [02_FrameRateIndependence.md](../Phase2_1/02_FrameRateIndependence.md).
+
 ### Curvas
 
 | Parâmetro | O que faz | Realistic | Responsive |
 |---|---|---|---|
 | `SharpAngleStart` | Ângulo entre entrada e velocidade a partir do qual a curva vira manobra: a velocidade passa a imitar a das animações de virada. (graus) | 50 | 50 |
 | `TrajectoryCurvature` | Faz a trajetória prevista acompanhar a curva em vez de sair pela tangente. 0 = original, 1 = giro medido inteiro. | 1 | 1 |
+
+**Fase 2.1.** Duas mudanças que não têm parâmetro aqui:
+
+- Acima da velocidade pedida, o corpo também faz curva. O componente aplica o termo de giro que o CharacterMovement pula nesse caso, com `GroundFriction` e `TurnAcceleration` da marcha a que a velocidade pertence. Vale nos dois perfis.
+- No Realistic, cada banco de virada vale numa faixa de velocidade, gravada em `DA_HM_MotionSet_Relaxed`. A tabela das faixas está em [03_PivotAndDirectionReversal.md](../Phase2_1/03_PivotAndDirectionReversal.md). O Responsive continua com os bancos do template.
 
 ### Escadas
 
@@ -166,7 +177,8 @@ Os valores saem de `Tools/Unreal/build_locomotion.py`, que cria os assets. Rodar
 | `bObstacleClearance` | Ergue o pé em balanço que atravessaria um degrau. | sim | sim |
 | `SwingClearance` | Folga entre a sola e a quina durante o balanço. (cm) | 4 | 4 |
 | `MaxLift` | Maior elevação do pé. (cm) | 28 | 28 |
-| `MaxReach` | Quanto a perna pode se esticar para alcançar o degrau de baixo. (cm) | 10 | 10 |
+| `MaxReach` | Quanto a perna pode se esticar para alcançar o degrau de baixo. (cm) | 26 | 26 |
+| `StepOutLift` | **Fase 2.1.** Quanto o pé se ergue quando a trava desiste e a animação o leva embora ainda apoiado: vira um passo curto, em vez de raspar no chão. Zero = não erguer. (cm) | 5 | 5 |
 | `RaiseFrequency` | Frequência da mola ao erguer o pé. rad/s. | 32 | 36 |
 | `LowerFrequency` | Frequência da mola ao baixar o pé. rad/s. | 14 | 16 |
 
@@ -229,5 +241,9 @@ Propriedades do Animation Blueprint original que o perfil muda enquanto está at
 | feet | Animation Blueprint | `PlantSettings_Stops.SpeedThreshold` | 20.0 | 20.0 |
 | feet | Animation Blueprint | `PlantSettings_Stops.UnplantRadius` | 40.0 | 40.0 |
 | feet | Animation Blueprint | `PlantSettings_Stops.ReplantRadiusRatio` | 0.5 | 0.5 |
+| feet | Animation Blueprint | `InterpolationSettings_Stops.UnplantLinearStiffness` (fase 2.1) | 100.0 | 100.0 |
+| feet | `AnimNode_FootPlacement` | `TraceSettings.StartOffset` (fase 2.1) | -50.0 | -50.0 |
 | pelvis | `AnimNode_FootPlacement` | `PelvisSettings.LinearStiffness` | 170.0 | 170.0 |
 | matching | `AnimNode_MotionMatching` | `PlayRate.Min` | 0.7 | original |
+
+As duas linhas da fase 2.1: a rigidez da mola que devolve o pé solto, nas paradas, era 250, e o pé atravessava 35 cm num tranco; a busca do piso partia de 75 cm acima do pé, e ele subia em mesas ao lado. Ver [03_PivotAndDirectionReversal.md](../Phase2_1/03_PivotAndDirectionReversal.md) e [05_StairsAndGroundAdaptation.md](../Phase2_1/05_StairsAndGroundAdaptation.md).
