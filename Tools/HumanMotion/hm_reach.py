@@ -260,8 +260,8 @@ def result_cell(cases: Sequence[Case]) -> hm.Cell:
 	return hm.Cell("; ".join(texts), RESULTS[names[0]][1] if names[0] in RESULTS else "")
 
 
-def joined(values: Sequence[str]) -> str:
-	return "; ".join(dict.fromkeys(value for value in values if value)) or hm.NA
+def joined(values: Sequence[str], empty: str = hm.NA) -> str:
+	return "; ".join(dict.fromkeys(value for value in values if value)) or empty
 
 
 def spread(column: str, cases: Sequence[Case]) -> str:
@@ -294,9 +294,12 @@ def write_tests(document: hm.Document, suites: Sequence[hm.Suite], tests: Sequen
 			if not group:
 				rows.append([test, hm.NA, suite.name, "0", hm.Cell("não executado", "muted"), hm.Cell(hm.NA, "muted"), hm.NA, hm.NA])
 				continue
-			skipped = [name for name, results in hm.check_results(group).items() if all(hm.pick(check, "skipped") for check in results)]
+			checks = hm.check_results(group)
+			skipped = [name for name, results in checks.items() if all(hm.pick(check, "skipped") for check in results)]
+			# Lista vazia só é boa notícia se houve verificações.
+			none = "nenhuma" if checks else hm.NA
 			rows.append([test, group.title or hm.NA, suite.name, str(len(group.runs)), hm.status_cell(group, "execution", hm.EXECUTION), hm.status_cell(group, "quality", hm.QUALITY),
-				joined(hm.failed_checks(group)), joined(skipped)])
+				joined(hm.failed_checks(group), none), joined(skipped, none)])
 	document.table(["Teste", "Título", "Configuração", "Execuções", "Execução", "Qualidade", "Reprovadas", "Puladas"], rows, "lllrllll")
 
 

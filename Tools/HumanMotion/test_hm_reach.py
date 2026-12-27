@@ -108,6 +108,13 @@ class ReportTest(unittest.TestCase):
 		self.assertEqual((row[0], row[-2], row[-1]), ("2", "Mão (1 de 2)", "Ângulo"))
 		self.assertEqual(self.cells("HM_119", hm.NA, "C_Realistic")[:2], ["0", "não executado"])
 
+	def test_no_failure_is_not_missing_data(self):
+		self.add_run("HM_087", 1, [touch("A_30")], checks=[{"name": "Pés", "functional": True, "passed": True, "skipped": False}])
+		self.add_run("HM_088", 1, [touch("B_90")])
+		self.assertEqual(self.run_tool()[0], 0)
+		self.assertEqual(self.cells("HM_087", "Título de HM_087", "C_Realistic")[-2:], ["nenhuma", "nenhuma"])
+		self.assertEqual(self.cells("HM_088", "Título de HM_088", "C_Realistic")[-2:], [hm.NA, hm.NA])
+
 	def test_doubtful_refusals_and_classes(self):
 		doubtful = refusal("E_Shelf", "limitRefusal", "Either", "PathObstructed", "reachable")
 		self.add_run("HM_115", 1, [dict(touch("M_30"), firstClass="DirectReach"), dict(doubtful, firstClass="Blocked"), refusal("M_90", "limitRefusal", "Either", verdict="undecided")])
