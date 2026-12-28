@@ -17,6 +17,8 @@ Nunca: `push --force`, `push --force-with-lease`, `reset --hard`, `git clean`, a
 
 ## Ciclo de uma etapa
 
+**Feche o editor antes de `git switch` e de `git merge`.** Trocar de branch apaga e recria arquivos em `Plugins`, que o editor mantém abertos.
+
 Começar, com `git status` limpo:
 
 ```powershell
