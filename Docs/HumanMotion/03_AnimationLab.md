@@ -71,6 +71,16 @@ Para juntar as imagens em vídeo é preciso uma ferramenta externa, que não é 
 ffmpeg -framerate 30 -i frame_%05d.png -vf "crop=trunc(iw/2)*2:trunc(ih/2)*2" -c:v libx264 -crf 20 -pix_fmt yuv420p video.mp4
 ```
 
+### Espaço em disco
+
+Cada imagem ocupa cerca de 1 MB: 10 s a 60 por segundo são uns 600 MB. Até a fase 3 as gravações somaram 87 mil imagens e 81 GiB. Regras:
+
+1. Antes de gravar, confira se há pelo menos 100 GiB livres no disco do projeto.
+2. Grave só o trecho que vai para o vídeo. Descarte ensaios no mesmo dia.
+3. Ao fim da sessão, gere o `.mp4`, confira-o e tire os frames do projeto: arquive em outro disco, com SHA-256 conferido, ou apague se puderem ser gravados de novo.
+4. `sequence.json` e os vídeos ficam. As imagens de `Evidencias` e `Screenshots` não são frames brutos e também ficam.
+5. Se `Saved/HumanMotion/Videos` passar de 10 GiB, arquive antes de gravar de novo.
+
 ## Alterar o laboratório
 
 O mapa é gerado por `Tools/Unreal/build_lab.py`. Os atores gerados têm a tag `HM.Generated` e são refeitos a cada execução; os demais são preservados. Para uma mudança permanente na geometria, edite o script e execute `build_locomotion.py` depois dele: sem isso, a tecla **G** fica sem personagem de comparação. Malhas e materiais que já existem são reaproveitados pelo nome: se mudar as medidas de uma rampa, de uma escada ou de um móvel, apague antes a malha correspondente em `/HumanMotion/Meshes`, ou a antiga continuará no mapa. Para um experimento, coloque atores à mão no mapa.

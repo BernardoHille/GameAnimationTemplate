@@ -29,24 +29,11 @@ A configuração foi feita só neste repositório (`git lfs install --local`, `c
 
 ## Branches
 
-| Branch | Uso |
-|---|---|
-| `main` | Base estável |
-| `feature/humanmotion-foundation` | Fases 0 e 1 |
+`main` é a versão estável e cada etapa tem a sua branch. Regras, comandos e versões em [GIT_WORKFLOW.md](GIT_WORKFLOW.md).
 
-Commits pequenos e por assunto: infraestrutura, plugin, integração, laboratório, testes, documentação.
+## Publicação
 
-## Publicar (decisão do proprietário)
-
-Nada foi enviado ao GitHub. Depois de revisar a lista de arquivos no relatório de conclusão:
-
-```powershell
-git push -u origin main
-```
-
-```powershell
-git push -u origin feature/humanmotion-foundation
-```
+O proprietário autorizou a publicação do conteúdo próprio em 28/12/2026, na LD04.0. Além do verificador, o primeiro envio teve uma revisão do conteúdo de todos os objetos LFS do histórico, que o verificador não abre: nenhum continha credencial ou dado pessoal, e os Blueprints derivados são filhos dos da Epic, não cópias. Repita essa revisão se um asset novo não for gerado pelos scripts de `Tools/Unreal`.
 
 O repositório é público e não tem licença, o que significa "todos os direitos reservados". Escolher uma licença é decisão do proprietário.
 
@@ -74,7 +61,7 @@ Não substitua o manifesto de `Docs`: `Test-PublishSafety.ps1` usa os resumos de
 
 ## Backup
 
-Há uma cópia completa do estado original fora do projeto, em `Documentos\HumanMotion_Backups\GameAnimationTemplate_5.9_original_2026-12-25`, conferida arquivo a arquivo contra o manifesto.
+O caminho para reconstruir o projeto está em [RESTORE_INSTRUCTIONS.md](RESTORE_INSTRUCTIONS.md). Há uma cópia completa do estado original fora do projeto, em `Documentos\HumanMotion_Backups\GameAnimationTemplate_5.9_original_2026-12-25`, conferida arquivo a arquivo contra o manifesto.
 
 ### Voltar ao original
 

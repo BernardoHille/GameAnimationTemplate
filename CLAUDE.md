@@ -6,9 +6,14 @@ Framework de movimento humano em Unreal Engine 5.9, construído sobre o Game Ani
 
 1. **Nunca modificar `/Game`, `Config/` nem o `.uproject`.** O conteúdo próprio vive em `/HumanMotion` e `/HumanMotionGASP`. Confira com `Tools/Test-Integrity.ps1`.
 2. **Nunca publicar conteúdo da Epic.** O repositório remoto é público e o `.gitignore` é uma lista de permissão. Rode `Tools/Test-PublishSafety.ps1` depois do `git add` e antes de cada commit: arquivos ainda não adicionados não são examinados. Não use `git add -f`.
-3. **Nunca fazer push, force push, `reset --hard` ou `git clean`** sem pedido explícito do proprietário.
+3. **Nunca fazer force push, `reset --hard`, `git clean`, apagar branch ou mover tag.** O push normal de conteúdo próprio está autorizado desde a LD04.0 (28/12/2026), seguindo `Docs/HumanMotion/GIT_WORKFLOW.md` e só com `Test-PublishSafety.ps1` aprovado. Mudar a visibilidade do repositório ou criar outro continua a depender de pedido explícito.
 4. **Nunca adicionar licença de código aberto** sem decisão do proprietário.
 5. **Nunca inventar medição.** O que não foi medido é declarado indisponível.
+6. **Conteúdo do jogo não entra neste repositório.** Cenários, texturas e materiais de terceiros vão para o repositório privado do jogo. Não configure um *remote* privado aqui: um push no lugar errado publicaria os assets.
+
+## Fluxo de Git
+
+`main` é a versão estável; cada etapa tem a sua branch (`feature/ld04-1-integration`). Commits pequenos, arquivos adicionados pelo nome, push da branch a cada checkpoint e, no mínimo, ao fim da sessão. Etapa concluída com testes aprovados: `git merge --no-ff` na `main`, push e, se for uma versão, tag anotada `vX.Y.Z`. Só declare sucesso depois de comparar com `git ls-remote`; se um push falhar, diga quais commits continuam só locais. Não comece uma etapa com sobras da anterior. Passo a passo em `Docs/HumanMotion/GIT_WORKFLOW.md`; recuperação em `Docs/HumanMotion/RESTORE_INSTRUCTIONS.md`.
 
 ## Onde está cada coisa
 
@@ -24,6 +29,7 @@ Framework de movimento humano em Unreal Engine 5.9, construído sobre o Game Ani
 | `Tools/Unreal` | Scripts Python que rodam dentro do editor |
 | `Tools/HumanMotion` | Relatórios: `hm_report.py` (geral), `hm_pivots.py` (viradas) e `hm_reach.py` (interação). Python puro, sem dependências |
 | `Docs/HumanMotion/Phase2_1` e `Phase3` | Documentação das fases 2.1 e 3 |
+| `Docs/HumanMotion/GIT_WORKFLOW.md` e `RESTORE_INSTRUCTIONS.md` | Fluxo de Git e recuperação do projeto |
 | `Saved/HumanMotion` | Resultados. Não versionado |
 | `Audit/` | Auditoria do template original. Local, não versionada. Leia também `Audit/ERRATA.md` |
 
@@ -127,10 +133,13 @@ Comentários explicam o porquê, não o quê. Sem pseudocódigo, sem módulo vaz
 - **Relógio sintético**: em `start_clocks` e `start_reach`, o jogo recebe quadros de duração escolhida, por mais que a máquina demore. Serve para comportamento, nunca para custo. Não misture os resultados com os de tempo real.
 - **`start_reach`**: por padrão, só o *Realistic* a 60 quadros por segundo, em `Reports/Phase3/C_Realistic_S060`. `configurations` troca o perfil de locomoção, e não o estilo de alcance. No perfil *Original*, HM_087 a HM_119 saem como `Unsupported`.
 - **Agachado**: a fase 3 não o valida. `MoveTo` recusa quem está agachado, e o alcance no lugar não tem teste nessa postura.
+- **Gravações PNG**: a tecla `P` gasta cerca de 1 MB por imagem e já somou 81 GiB no disco do projeto. Converta em vídeo e arquive os frames fora do projeto ao fim da sessão. Ver `03_AnimationLab.md`, em "Vídeo".
 - **Colisão simples**: uma malha sem ela é invisível para a percepção e para o braço, que a atravessa.
 - **`hm_report.py benchmark` com `reach_*`**: não lê os contadores `counter_`. Ver `Phase3/19_Performance.md`.
 
 ## Estado atual
+
+LD04.0 (28/12/2026): projeto consolidado e publicado, com backup completo em disco. A seguir vem a LD04.1, integração piloto de um cenário do jogo *Prazo de Validade*. O HumanMotion continua independente de qualquer cenário.
 
 Fases 0 e 1 concluídas e validadas: proteção dos originais, plugins, laboratório, telemetria, testes e baseline.
 
