@@ -1,0 +1,25 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "HumanMotion - Integração com o Game Animation Sample",
+	"Description": "Personagem, GameMode e laboratório que ligam o HumanMotion ao Game Animation Sample. Requer o conteúdo original do template em /Game.",
+	"Category": "Animation",
+	"CreatedBy": "BernardoHille",
+	"CreatedByURL": "https://github.com/BernardoHille",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": true,
+	"CanContainContent": true,
+	"NoCode": true,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"Plugins": [
+		{
+			"Name": "HumanMotion",
+			"Enabled": true
+		}
+	]
+}
