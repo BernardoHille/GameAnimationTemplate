@@ -341,6 +341,8 @@ private:
 	/** Desiste do pedido que espera a vez, avisando. */
 	void DropPending(EHMReachReason Reason);
 	void WarnIfExhausted(const FHMSpatialQueries& Queries) const;
+	/** Com HumanMotion.Interaction.LogBlockers: os lugares tentados e por que cada um não serviu. */
+	void LogRejections() const;
 	void LogBlockers(const FHMInteractionPointState& Point, const FHMSpatialQueries& Queries) const;
 	void EndContact();
 	/** Único fim de uma interação. */

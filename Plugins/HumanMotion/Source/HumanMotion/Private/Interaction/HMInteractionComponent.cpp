@@ -826,6 +826,8 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 	const AActor* TargetActor = Record.Target.Target->GetOwner();
 	TOptional<FHMSpatialQueries> BodyQueries(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
 	TOptional<FHMSpatialQueries> ArmQueries(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
+	const bool bRecord = bRecordStances || FHMSpatialQueries::IsLoggingBlockers();
+	StanceCandidates.Reset();
 	bool bMindMechanism = Mechanism.IsValid();
 	bool bAllowClimbing = false;
 	double Follow = bMindMechanism ? 0.75 * Mechanism->Settings.ReleaseFraction : 0.0;
@@ -883,13 +885,13 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		}
 		return Candidate.Rejection == EHMReachReason::None;
 	};
-	Reaching::FStancePlan Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+	Reaching::FStancePlan Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
 	if (!Plan.bFound)
 	{
 		bAllowClimbing = true;
 		BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
 		ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
-		Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+		Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
 	}
 	if (!Plan.bFound && bMindMechanism)
 	{
@@ -900,7 +902,7 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 			Follow = Share;
 			BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
 			ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
-			Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+			Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
 			if (Plan.bFound)
 			{
 				break;
@@ -914,13 +916,13 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		bClear = true;
 		BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
 		ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
-		Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+		Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
 	}
 	if (!Plan.bFound && bMindMechanism)
 	{
 		// Num canto apertado não há lugar ideal. A peça anda até onde a mão for, ou até encostar em alguém, e para.
 		bMindMechanism = false;
-		Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+		Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
 	}
 	LastPlanQueries = BodyQueries->GetNumQueries() + ArmQueries->GetNumQueries();
 	LastPlanCostMs = static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - StartCycles));
@@ -930,6 +932,7 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		WarnIfExhausted(*ArmQueries);
 		LogBlockers(Point, *BodyQueries);
 		LogBlockers(Point, *ArmQueries);
+		LogRejections();
 		return Plan.Reason == EHMReachReason::None ? EHMReachReason::NoStance : Plan.Reason;
 	}
 	if (Record.State == EHMInteractionState::Evaluating && Plan.Best.Distance <= UE_KINDA_SMALL_NUMBER && FMath::Abs(Plan.Best.Turn) <= UE_KINDA_SMALL_NUMBER)
@@ -1470,6 +1473,20 @@ void UHMInteractionComponent::LogBlockers(const FHMInteractionPointState& Point,
 	{
 		const FHMReachGoal Goal = Point.MakeGoal();
 		UE_LOG(LogHumanMotion, Log, TEXT("%s, em %s com normal %s: %s"), *Point.Point.Id.ToString(), *Goal.Location.ToCompactString(), *Goal.Normal.ToCompactString(), *Text);
+	}
+}
+
+void UHMInteractionComponent::LogRejections() const
+{
+	if (!FHMSpatialQueries::IsLoggingBlockers())
+	{
+		return;
+	}
+	for (int32 Index = 0; Index < StanceCandidates.Num(); ++Index)
+	{
+		const HumanMotion::Reach::FStance& Candidate = StanceCandidates[Index];
+		UE_LOG(LogHumanMotion, Log, TEXT("  candidato %d: %s, a %.0f cm e %.0f graus: %s"), Index, *Candidate.Location.ToCompactString(), Candidate.Distance, Candidate.Turn,
+			*StaticEnum<EHMReachReason>()->GetNameStringByValue(static_cast<int64>(Candidate.Rejection)));
 	}
 }
 
