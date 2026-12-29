@@ -786,6 +786,8 @@ void UHMReachComponent::ApplyReach()
 	Arm.FingerAxis = GetFrame(Status.Hand).ContactInBone.GetAxisX();
 	Arm.WristRange = static_cast<float>(FMath::RadiansToDegrees(HumanMotion::Reach::GetWristRange(Solution.Wrist - Solution.Elbow, Solution.HandRotation.GetAxisX())));
 	Arm.ElbowDirection = ElbowDirection.Get();
+	// A mão fecha na chegada e abre assim que solta.
+	Arm.FingerCurl = FMath::Clamp(Goal.Grip, 0.0f, 1.0f) * static_cast<float>(FMath::SmoothStep(0.72, 1.0, S));
 	Arm.bUseShoulderOffset = true;
 	Arm.ShoulderOffset = ShoulderOffset.Get() * ToActor;
 	BodyControl->SetControlTarget(ArmHandle, Arm);
@@ -1060,6 +1062,26 @@ bool UHMReachComponent::GetContactTransform(EHMHand Hand, EHMHandContact InConta
 	const FQuat Rotation = (Bone.GetRotation() * Frame.ContactInBone).GetNormalized();
 	const FVector Offset = (InContact == EHMHandContact::Palm ? Setup.PalmOffset : Setup.FingertipOffset) * MeshComponent->GetComponentScale().Z;
 	OutTransform = FTransform(Rotation, Bone.GetLocation() + Rotation.RotateVector(Offset));
+	return true;
+}
+
+bool UHMReachComponent::MakeHandTarget(EHMHand Hand, EHMHandContact InContact, const FTransform& World, FHMBodyControlTarget& Out) const
+{
+	const USkeletalMeshComponent* MeshComponent = Mesh.Get();
+	const FHandFrame& Frame = GetFrame(Hand);
+	if (!MeshComponent || Hand == EHMHand::None || Frame.BoneIndex == INDEX_NONE)
+	{
+		return false;
+	}
+	const FHMHandContactSetup& Setup = GetSetup(Hand);
+	const FQuat Rotation = World.GetRotation();
+	const FVector Offset = (InContact == EHMHandContact::Palm ? Setup.PalmOffset : Setup.FingertipOffset) * MeshComponent->GetComponentScale().Z;
+	Out.bUseEffector = true;
+	Out.bWorldSpace = true;
+	Out.EffectorLocation = World.GetLocation() - Rotation.RotateVector(Offset);
+	Out.bUseEffectorRotation = true;
+	Out.EffectorRotation = (Rotation * Frame.ContactInBone.Inverse()).Rotator();
+	Out.FingerAxis = Frame.ContactInBone.GetAxisX();
 	return true;
 }
 

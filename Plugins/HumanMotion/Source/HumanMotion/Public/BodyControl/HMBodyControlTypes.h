@@ -100,7 +100,11 @@ struct HUMANMOTION_API FHMBodyControlTarget
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
 	TArray<FHMBoneRotation> BoneRotations;
 
-	/** Leva a mão (regiões de braço e mão) até EffectorLocation com cinemática inversa. */
+	/**
+	 * Leva a mão (regiões de braço e mão) ou o pé (regiões de perna e pé) até EffectorLocation com cinemática inversa. No pé, o que chega
+	 * ali é a sola debaixo da bola, e EffectorRotation diz como ela fica: X = para onde a ponta aponta, Z = para cima. ElbowDirection é
+	 * para onde o joelho dobra. Um pé conduzido assim ignora o piso.
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
 	bool bUseEffector = false;
 
@@ -168,9 +172,30 @@ struct HUMANMOTION_API FHMBodyControlTarget
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (Units = "cm"))
 	FVector PelvisOffset = FVector::ZeroVector;
 
+	/**
+	 * Põe a pelve em PelvisLocation, no mundo ou no referencial do ator conforme bWorldSpace, em vez de deslocá-la. Para quem conduz o corpo
+	 * inteiro, como numa escada de mão: a pose recebida pode estar atrasada em relação à cápsula. Só nas regiões Root e Pelvis.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	bool bUsePelvisLocation = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (Units = "cm"))
+	FVector PelvisLocation = FVector::ZeroVector;
+
+	/**
+	 * Vira o corpo inteiro, em torno da vertical, para esta direção (no mundo ou no referencial do ator, conforme bWorldSpace). Zero = como a
+	 * animação o deixou. Só nas regiões Root e Pelvis, junto de quem também conduz os pés.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
+	FVector BodyFacing = FVector::ZeroVector;
+
 	/** Prende os pés onde estão no mundo, mesmo que o clipe de repouso troque. Só nas regiões Root e Pelvis, e com o personagem parado. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
 	bool bPlantFeet = false;
+
+	/** Fecha os dedos somando à pose: 0 = como a animação os deixou, 1 = em volta de uma barra. Só com efetor, nas regiões de braço e mão. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl", meta = (ClampMin = "0", ClampMax = "1"))
+	float FingerCurl = 0.0f;
 
 	/** Volta o rosto para GazeLocation. Só na região Head. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "BodyControl")
@@ -295,7 +320,11 @@ struct HUMANMOTION_API FHMResolvedBodyControl
 	FVector TrunkTurn = FVector::ZeroVector;
 	/** No referencial do componente da malha. */
 	FVector PelvisOffset = FVector::ZeroVector;
+	bool bUsePelvisLocation = false;
+	FVector PelvisLocation = FVector::ZeroVector;
+	FVector BodyFacing = FVector::ZeroVector;
 	bool bPlantFeet = false;
+	float FingerCurl = 0.0f;
 	bool bUseGaze = false;
 	FVector GazeLocation = FVector::ZeroVector;
 	FVector GazeLimits = FVector::ZeroVector;

@@ -25,5 +25,6 @@ FHMReachGoal FHMInteractionPointState::MakeGoal() const
 	Goal.Normal = Point.bUseNormal ? World.GetUnitAxis(EAxis::Z) : FVector::ZeroVector;
 	Goal.Fingers = Point.bUseFingers ? World.GetUnitAxis(EAxis::X) : FVector::ZeroVector;
 	Goal.Contact = Point.Contact;
+	Goal.Grip = Point.Grip;
 	return Goal;
 }

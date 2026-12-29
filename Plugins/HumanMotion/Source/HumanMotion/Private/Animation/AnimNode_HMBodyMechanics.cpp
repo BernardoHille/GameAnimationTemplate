@@ -126,11 +126,11 @@ namespace HumanMotion::BodyMechanicsNodePrivate
 	{
 		if (!FMath::IsFinite(Control.Weight) || Control.Weight <= 0.0f || Control.EffectorRotation.ContainsNaN()
 			|| !FMath::IsFinite(Control.EffectorAlpha) || !FMath::IsFinite(Control.EffectorRotationAlpha)
-			|| !FMath::IsFinite(Control.WristRange) || Control.FingerAxis.ContainsNaN())
+			|| !FMath::IsFinite(Control.WristRange) || !FMath::IsFinite(Control.FingerCurl) || Control.FingerAxis.ContainsNaN())
 		{
 			return false;
 		}
-		for (const FVector* Value : { &Control.EffectorLocation, &Control.ElbowDirection, &Control.EffectorOffset, &Control.ShoulderOffset, &Control.TrunkTurn, &Control.PelvisOffset,
+		for (const FVector* Value : { &Control.EffectorLocation, &Control.ElbowDirection, &Control.EffectorOffset, &Control.ShoulderOffset, &Control.TrunkTurn, &Control.PelvisOffset, &Control.PelvisLocation, &Control.BodyFacing,
 			&Control.GazeLocation, &Control.GazeLimits })
 		{
 			if (Value->ContainsNaN())
@@ -199,6 +199,8 @@ struct FAnimNode_HMBodyMechanics::FEvaluation
 	TArray<FCompactPoseBoneIndex, TInlineAllocator<32>> Bones;
 	/** Posição na cadeia de cada giro dos controles, na ordem em que eles aparecem em Input.Controls. */
 	TArray<int32, TInlineAllocator<16>> ControlBones;
+	/** Posição na cadeia das falanges de cada mão, quatro dedos de três. Vazio = ninguém fecha a mão. */
+	TArray<int32, TInlineAllocator<12>> Fingers[2];
 	FLeg Legs[2];
 	/** No referencial do corpo: X = frente, Y = direita, Z = cima. */
 	FVector PelvisOffset = FVector::ZeroVector;
@@ -443,9 +445,31 @@ void FAnimNode_HMBodyMechanics::InitializeBoneReferences(const FBoneContainer& R
 		Sole.HeelInFoot = Foot.InverseTransformPosition(OnFloor(Foot.GetLocation() - Forward * HeelBackOffset));
 		Sole.BallInBall = Ball.InverseTransformPosition(OnFloor(Ball.GetLocation()));
 		Sole.ToeInBall = Ball.InverseTransformPosition(OnFloor(Ball.GetLocation() + Forward * ToeForwardOffset));
+		Sole.SoleInFoot = Foot.InverseTransformPosition(OnFloor(Ball.GetLocation()));
+		Sole.FootInSole = FRotationMatrix::MakeFromXZ(Forward, FVector::UpVector).ToQuat().Inverse() * Foot.GetRotation();
 		Sole.bValid = true;
 		return Sole;
 	};
+	for (int32 Side = 0; Side < 2; ++Side)
+	{
+		for (const TCHAR* Finger : { TEXT("index"), TEXT("middle"), TEXT("ring"), TEXT("pinky") })
+		{
+			for (int32 Joint = 1; Joint <= 3; ++Joint)
+			{
+				const int32 PoseIndex = RequiredBones.GetPoseBoneIndexForBoneName(FName(*FString::Printf(TEXT("%s_%02d_%s"), Finger, Joint, Side == 0 ? TEXT("l") : TEXT("r"))));
+				const FCompactPoseBoneIndex Index = PoseIndex != INDEX_NONE ? RequiredBones.MakeCompactPoseIndex(FMeshPoseBoneIndex(PoseIndex)) : FCompactPoseBoneIndex(INDEX_NONE);
+				if (Index.IsValid())
+				{
+					Rig.Fingers[Side].Add(Index);
+				}
+			}
+		}
+		if (Rig.Fingers[Side].Num() != 12)
+		{
+			// Um LOD sem parte dos dedos: melhor a mão como veio do que meia mão fechada.
+			Rig.Fingers[Side].Reset();
+		}
+	}
 	Rig.LeftSole = MeasureSole(LeftLeg, Rig.LeftLeg);
 	Rig.RightSole = MeasureSole(RightLeg, Rig.RightLeg);
 
@@ -546,6 +570,22 @@ bool FAnimNode_HMBodyMechanics::SolvePose(FComponentSpacePoseContext& Output, do
 	// Um controle pode pedir qualquer osso do esqueleto. Entra na cadeia agora, para acompanhar tudo o que mexer acima dele.
 	for (const FHMResolvedBodyControl& Control : Input.Controls)
 	{
+		const bool bLeftHand = Control.Region == EHMBodyRegion::LeftArm || Control.Region == EHMBodyRegion::LeftHand;
+		const int32 HandSide = bLeftHand ? 0 : 1;
+		if (Control.FingerCurl > 0.0f && Control.bUseEffector && Evaluation.Fingers[HandSide].IsEmpty()
+			&& Evaluation.Chain.Num() + Rig.Fingers[HandSide].Num() <= FPoseChain::MaxBones)
+		{
+			for (const FCompactPoseBoneIndex Index : Rig.Fingers[HandSide])
+			{
+				uint64 AncestorMask = 0;
+				for (int32 Other = 0; Other < Evaluation.Chain.Num(); ++Other)
+				{
+					AncestorMask |= RequiredBones.BoneIsChildOf(Index, Evaluation.Bones[Other]) ? uint64(1) << Other : uint64(0);
+				}
+				Evaluation.Fingers[HandSide].Add(Evaluation.Chain.Add(Output.Pose.GetComponentSpaceTransform(Index), AncestorMask));
+				Evaluation.Bones.Add(Index);
+			}
+		}
 		for (const TPair<FName, FQuat>& Rotation : Control.BoneRotations)
 		{
 			const int32 MeshIndex = RequiredBones.GetPoseBoneIndexForBoneName(Rotation.Key);
@@ -897,6 +937,8 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 	const double FootWeight = Input.Weight * Input.FootWeight;
 	FFootGoal Goals[2];
 	double DropTarget = 0.0;
+	/** Quem conduz um pé também põe a pelve onde quer. */
+	bool bDrivenLegs = false;
 
 	for (int32 Side = 0; Side < 2; ++Side)
 	{
@@ -967,8 +1009,24 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 			Goal.bMoved = true;
 		}
 
+		const FHMResolvedBodyControl* LegControl = Leg.Sole->bValid ? FindLegControl(Side == 0) : nullptr;
+		if (LegControl)
+		{
+			const double Along = FMath::Clamp(static_cast<double>(LegControl->Weight), 0.0, 1.0) * FMath::Clamp(static_cast<double>(LegControl->EffectorAlpha), 0.0, 1.0);
+			const FQuat Turned = LegControl->bUseEffectorRotation
+				? FQuat::Slerp(Goal.Rotation, (LegControl->EffectorRotation * Leg.Sole->FootInSole).GetNormalized(), Along) : Goal.Rotation;
+			// Os dois extremos com a mesma rotação: a sola segue uma linha, e não o arco do tornozelo.
+			const FVector Offset = Turned.RotateVector(Leg.Sole->SoleInFoot);
+			const FVector Sole = Goal.Location + Goal.Rotation.RotateVector(Leg.Sole->SoleInFoot);
+			Goal.Location = FMath::Lerp(Sole, LegControl->EffectorLocation + LegControl->EffectorOffset, Along) - Offset;
+			Goal.Rotation = Turned;
+			Goal.Lift = Goal.Slide = Goal.Tilt = 0.0;
+			Goal.bMoved = true;
+			bDrivenLegs = true;
+		}
+
 		// O degrau de baixo está além da perna: a pelve cede só o que falta, e nunca mais do que o pé vai descer.
-		if (Adjustment.Lift < 0.0)
+		if (Adjustment.Lift < 0.0 && !LegControl)
 		{
 			const double Descent = -Adjustment.Lift * FootWeight;
 			const FVector Lowered = Leg.Foot.GetLocation() - Up * Descent;
@@ -1001,7 +1059,7 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 		Softness = FMath::Max(Softness, LegSoftness);
 	}
 	const double Hold = FMath::Min(Needs[0] + SoftPositive(Needs[1] - Needs[0], Softness), MaxHoldDrop);
-	if ((Chain.IsTouched(Rig.Pelvis) || Evaluation.Legs[0].Planted > 0.0 || Evaluation.Legs[1].Planted > 0.0) && Hold > LocationTolerance)
+	if ((Chain.IsTouched(Rig.Pelvis) || Evaluation.Legs[0].Planted > 0.0 || Evaluation.Legs[1].Planted > 0.0) && Hold > LocationTolerance && !bDrivenLegs)
 	{
 		Chain.Move(Rig.Pelvis, Up * -Hold);
 		Evaluation.PelvisOffset.Z -= Hold;
@@ -1050,6 +1108,22 @@ void FAnimNode_HMBodyMechanics::ApplyLegs(FEvaluation& Evaluation)
 		// A perna parte da pose recebida, não da que a pelve arrastou: o joelho não deve herdar o giro do quadril.
 		FLimbPose Limb = Leg.Entry;
 		SolveLimb(Limb, Hip, Goal.Location, Evaluation.Axes.Forward);
+		const FHMResolvedBodyControl* LegControl = FindLegControl(Side == 0);
+		if (LegControl && !LegControl->ElbowDirection.IsNearlyZero())
+		{
+			// O joelho gira em torno da linha do quadril ao tornozelo, que fica onde está.
+			const FVector Line = (Limb.End.GetLocation() - Hip).GetSafeNormal();
+			const FVector Knee = FVector::VectorPlaneProject(Limb.Lower.GetLocation() - Hip, Line);
+			const FVector Wanted = FVector::VectorPlaneProject(LegControl->ElbowDirection, Line);
+			if (!Line.IsZero() && Knee.SizeSquared() > 0.25 && !Wanted.IsNearlyZero(0.05))
+			{
+				const double Angle = FMath::Atan2(Line | (Knee ^ Wanted), Knee | Wanted) * FMath::Clamp(static_cast<double>(LegControl->Weight), 0.0, 1.0);
+				const FQuat Swivel(Line, Angle);
+				Limb.Upper.SetRotation((Swivel * Limb.Upper.GetRotation()).GetNormalized());
+				Limb.Lower.SetRotation((Swivel * Limb.Lower.GetRotation()).GetNormalized());
+				Limb.Lower.SetLocation(Hip + Swivel.RotateVector(Limb.Lower.GetLocation() - Hip));
+			}
+		}
 		Chain.Set(Leg.Slots->Upper, Limb.Upper.GetRotation(), Limb.Upper.GetLocation());
 		Chain.Set(Leg.Slots->Lower, Limb.Lower.GetRotation(), Limb.Lower.GetLocation());
 		Chain.Set(Leg.Slots->End, Goal.Rotation, Limb.End.GetLocation());
@@ -1169,6 +1243,18 @@ void FAnimNode_HMBodyMechanics::ApplyBodyControls(FEvaluation& Evaluation)
 	using namespace HumanMotion::BodyMechanics;
 	using namespace HumanMotion::BodyMechanicsNodePrivate;
 
+	for (const FHMResolvedBodyControl& Control : Input.Controls)
+	{
+		const FVector Facing = FVector::VectorPlaneProject(Control.BodyFacing, Evaluation.Axes.Up);
+		if ((Control.Region == EHMBodyRegion::Root || Control.Region == EHMBodyRegion::Pelvis) && !Facing.IsNearlyZero(0.01))
+		{
+			const double Angle = FMath::Atan2(Facing | Evaluation.Axes.Right, Facing | Evaluation.Axes.Forward) * FMath::Min(Control.Weight, 1.0f);
+			const FQuat Spin(Evaluation.Axes.Up, Angle);
+			Evaluation.Chain.Turn(Rig.Pelvis, Spin);
+			Evaluation.Axes = FBodyFrame::Make(Spin.RotateVector(Evaluation.Axes.Forward));
+		}
+	}
+
 	FVector Offset = FVector::ZeroVector;
 	FVector Turn = FVector::ZeroVector;
 	for (const FHMResolvedBodyControl& Control : Input.Controls)
@@ -1178,6 +1264,10 @@ void FAnimNode_HMBodyMechanics::ApplyBodyControls(FEvaluation& Evaluation)
 		if (bRoot || Control.Region == EHMBodyRegion::Pelvis)
 		{
 			Offset += Control.PelvisOffset * ControlWeight;
+			if (Control.bUsePelvisLocation)
+			{
+				Offset += (Control.PelvisLocation - Evaluation.Chain[Rig.Pelvis].GetLocation()) * ControlWeight;
+			}
 		}
 		if (bRoot || Control.Region == EHMBodyRegion::Spine || Control.Region == EHMBodyRegion::Chest)
 		{
@@ -1323,4 +1413,47 @@ void FAnimNode_HMBodyMechanics::ApplyEffector(FEvaluation& Evaluation, const FHM
 	Chain.Set(Arm.Upper, Limb.Upper.GetRotation(), Limb.Upper.GetLocation());
 	Chain.Set(Arm.Lower, Limb.Lower.GetRotation(), Limb.Lower.GetLocation());
 	Chain.Set(Arm.End, HandRotation, Limb.End.GetLocation());
+	CurlFingers(Evaluation, bLeft, FMath::Clamp(static_cast<double>(Control.FingerCurl), 0.0, 1.0) * ControlWeight);
+}
+
+void FAnimNode_HMBodyMechanics::CurlFingers(FEvaluation& Evaluation, bool bLeft, double Amount) const
+{
+	// Flexão somada em cada junta para a mão fechar numa barra de uns 3 cm. graus.
+	constexpr double JointAngles[3] = { 48.0, 62.0, 38.0 };
+
+	const TArray<int32, TInlineAllocator<12>>& Slots = Evaluation.Fingers[bLeft ? 0 : 1];
+	if (Slots.Num() != 12 || Amount <= UE_KINDA_SMALL_NUMBER)
+	{
+		return;
+	}
+	HumanMotion::BodyMechanics::FPoseChain& Chain = Evaluation.Chain;
+	const FVector Hand = Chain[(bLeft ? Rig.LeftArm : Rig.RightArm).End].GetLocation();
+	const FVector Fingers = (Chain[Slots[3]].GetLocation() - Hand).GetSafeNormal();
+	const FVector Across = Chain[Slots[9]].GetLocation() - Chain[Slots[0]].GetLocation();
+	// As mãos são espelhadas: ver UHMReachComponent::MeasureHands.
+	const FVector PalmOut = (bLeft ? Fingers ^ Across : Across ^ Fingers).GetSafeNormal();
+	const FVector Axis = (Fingers ^ PalmOut).GetSafeNormal();
+	if (Axis.IsZero())
+	{
+		return;
+	}
+	for (int32 Finger = 0; Finger < 4; ++Finger)
+	{
+		for (int32 Joint = 0; Joint < 3; ++Joint)
+		{
+			Chain.Turn(Slots[Finger * 3 + Joint], FQuat(Axis, FMath::DegreesToRadians(JointAngles[Joint] * Amount)));
+		}
+	}
+}
+
+const FHMResolvedBodyControl* FAnimNode_HMBodyMechanics::FindLegControl(bool bLeft) const
+{
+	const EHMBodyRegion Leg = bLeft ? EHMBodyRegion::LeftLeg : EHMBodyRegion::RightLeg;
+	const EHMBodyRegion Foot = bLeft ? EHMBodyRegion::LeftFoot : EHMBodyRegion::RightFoot;
+	// O último da lista é o da região mais específica.
+	const int32 Index = Input.Controls.FindLastByPredicate([Leg, Foot](const FHMResolvedBodyControl& Control)
+	{
+		return Control.bUseEffector && (Control.Region == Leg || Control.Region == Foot);
+	});
+	return Index != INDEX_NONE ? &Input.Controls[Index] : nullptr;
 }

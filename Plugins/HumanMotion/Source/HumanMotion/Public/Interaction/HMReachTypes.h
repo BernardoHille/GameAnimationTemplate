@@ -106,7 +106,11 @@ enum class EHMReachReason : uint8
 	/** O ponto exige uma etiqueta que o personagem não tem. */
 	MissingRequirement,
 	/** Fora do campo da câmera e do setor à frente do corpo. */
-	OutOfView
+	OutOfView,
+	/** A mão chegou, mas a peça está trancada ou presa. */
+	TargetLocked,
+	/** A peça parou contra alguém ou alguma coisa antes de abrir o bastante. */
+	TargetObstructed
 };
 
 /** Fases de uma interação, na ordem em que acontecem. As que não são necessárias são puladas. */
@@ -220,6 +224,8 @@ struct HUMANMOTION_API FHMReachGoal
 	/** Para onde os dedos apontam. Zero = o que for natural para o antebraço. */
 	FVector Fingers = FVector::ZeroVector;
 	EHMHandContact Contact = EHMHandContact::Palm;
+	/** Quanto os dedos se fecham ao chegar. 0..1. Só aparência: o contato continua a ser o mesmo ponto. */
+	float Grip = 0.0f;
 };
 
 /** Como o corpo inteiro se dispõe para a mão chegar ao alvo. */

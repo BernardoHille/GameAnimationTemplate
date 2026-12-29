@@ -182,6 +182,9 @@ private:
 		FVector HeelInFoot = FVector::ZeroVector;
 		FVector BallInBall = FVector::ZeroVector;
 		FVector ToeInBall = FVector::ZeroVector;
+		/** O chão debaixo da bola visto do osso do pé, e o osso visto da sola (X = ponta, Z = cima). */
+		FVector SoleInFoot = FVector::ZeroVector;
+		FQuat FootInSole = FQuat::Identity;
 	};
 
 	/** Ossos encontrados no esqueleto e no LOD atuais. Refeito a cada troca. */
@@ -203,6 +206,8 @@ private:
 		/** Frente e topo do corpo na pose de referência, vistos da cabeça e da vértebra mais alta. */
 		FQuat FaceInHead = FQuat::Identity;
 		FQuat FaceInChest = FQuat::Identity;
+		/** Falanges dos quatro dedos, da base à ponta, por mão. Só entram na cadeia de trabalho quando alguém fecha a mão. */
+		TArray<FCompactPoseBoneIndex, TInlineAllocator<12>> Fingers[2];
 	};
 
 	/** Dados que só existem durante uma avaliação. */
@@ -227,6 +232,10 @@ private:
 	void ApplyBodyControls(FEvaluation& Evaluation);
 	void ApplyGaze(FEvaluation& Evaluation, const FHMResolvedBodyControl& Control, double ControlWeight) const;
 	void ApplyEffector(FEvaluation& Evaluation, const FHMResolvedBodyControl& Control, double ControlWeight);
+	/** Fecha os dedos em torno do eixo que os leva à palma. Depois de a mão estar no lugar. */
+	void CurlFingers(FEvaluation& Evaluation, bool bLeft, double Amount) const;
+	/** O controle que conduz um pé, ou nenhum. */
+	const FHMResolvedBodyControl* FindLegControl(bool bLeft) const;
 	/** Divide um giro entre o pescoço e a cabeça. */
 	void TurnHead(FEvaluation& Evaluation, const FQuat& Rotation) const;
 

@@ -382,7 +382,11 @@ void FHMBodyControlArbiter::BuildSnapshot(const FTransform& ActorFeetTransform, 
 		Control.ShoulderOffset = MeshTransform.InverseTransformVector(ActorFeetTransform.TransformVector(Target.ShoulderOffset));
 		Control.TrunkTurn = Target.TrunkTurn;
 		Control.PelvisOffset = MeshTransform.InverseTransformVector(ActorFeetTransform.TransformVector(Target.PelvisOffset));
+		Control.bUsePelvisLocation = Target.bUsePelvisLocation;
+		Control.PelvisLocation = MeshTransform.InverseTransformPosition(Target.bWorldSpace ? Target.PelvisLocation : ActorFeetTransform.TransformPosition(Target.PelvisLocation));
+		Control.BodyFacing = MeshTransform.InverseTransformVectorNoScale(Target.bWorldSpace ? Target.BodyFacing : ActorFeetTransform.TransformVectorNoScale(Target.BodyFacing));
 		Control.bPlantFeet = Target.bPlantFeet;
+		Control.FingerCurl = Target.FingerCurl;
 		Control.bUseGaze = Target.bUseGaze;
 		Control.GazeLocation = MeshTransform.InverseTransformPosition(Target.bWorldSpace ? Target.GazeLocation : ActorFeetTransform.TransformPosition(Target.GazeLocation));
 		Control.GazeLimits = Target.GazeLimits;
@@ -560,7 +564,7 @@ void FHMBodyControlArbiter::Advance(FEntry& Entry, double DeltaSeconds)
 
 bool FHMBodyControlArbiter::IsTargetValid(const FHMBodyControlTarget& Target)
 {
-	for (const FVector& Value : { Target.EffectorLocation, Target.ElbowDirection, Target.EffectorOffset, Target.ShoulderOffset, Target.TrunkTurn, Target.PelvisOffset, Target.GazeLocation, Target.GazeLimits })
+	for (const FVector& Value : { Target.EffectorLocation, Target.ElbowDirection, Target.EffectorOffset, Target.ShoulderOffset, Target.TrunkTurn, Target.PelvisOffset, Target.PelvisLocation, Target.BodyFacing, Target.GazeLocation, Target.GazeLimits })
 	{
 		if (Value.ContainsNaN())
 		{
@@ -569,7 +573,7 @@ bool FHMBodyControlArbiter::IsTargetValid(const FHMBodyControlTarget& Target)
 	}
 	const auto IsFraction = [](float Value) { return Value >= 0.0f && Value <= 1.0f; };
 	if (Target.EffectorRotation.ContainsNaN() || !IsFraction(Target.EffectorAlpha) || !IsFraction(Target.EffectorRotationAlpha)
-		|| !FMath::IsFinite(Target.WristRange) || Target.FingerAxis.ContainsNaN())
+		|| !FMath::IsFinite(Target.WristRange) || !IsFraction(Target.FingerCurl) || Target.FingerAxis.ContainsNaN())
 	{
 		return false;
 	}
