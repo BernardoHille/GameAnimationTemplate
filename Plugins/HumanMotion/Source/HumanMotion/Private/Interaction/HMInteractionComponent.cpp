@@ -57,6 +57,8 @@ namespace HumanMotion::InteractionPrivate
 	constexpr double GazeDistance = 220.0;
 	constexpr float UrgentSpeed = 420.0f;
 	constexpr float FloorSearch = 45.0f;
+	/** Desnível entre onde se está e onde se para que não chama atenção: um degrau. cm. */
+	constexpr double MaxCasualStep = 24.0;
 	/** A mão se acomoda antes de fazer força, e insiste um pouco numa peça trancada. s. */
 	constexpr float GripTime = 0.12f;
 	constexpr float RefusedTime = 0.5f;
@@ -825,6 +827,7 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 	TOptional<FHMSpatialQueries> BodyQueries(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
 	TOptional<FHMSpatialQueries> ArmQueries(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
 	bool bMindMechanism = Mechanism.IsValid();
+	bool bAllowClimbing = false;
 	double Follow = bMindMechanism ? 0.75 * Mechanism->Settings.ReleaseFraction : 0.0;
 	bool bClear = true;
 	const auto Validate = [&](Reaching::FStance& Candidate)
@@ -846,6 +849,12 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		}
 		// O piso de lá pode estar em outra altura: o alcance é o de quem está em pé nele.
 		const bool bLevel = FMath::Abs(Floor.Z - Candidate.Location.Z) < 1.0;
+		// Subir num caixote para alcançar o que já se alcança do chão não é o que uma pessoa faz: só sem outro jeito.
+		if (!bAllowClimbing && FMath::Abs(Floor.Z - Feet.Z) > MaxCasualStep)
+		{
+			Candidate.Rejection = EHMReachReason::NoStance;
+			return false;
+		}
 		Candidate.Location = Floor;
 		const FTransform There(FRotator(0.0, Candidate.Yaw, 0.0), Floor);
 		if (!bLevel)
@@ -875,6 +884,13 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		return Candidate.Rejection == EHMReachReason::None;
 	};
 	Reaching::FStancePlan Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+	if (!Plan.bFound)
+	{
+		bAllowClimbing = true;
+		BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
+		ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
+		Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+	}
 	if (!Plan.bFound && bMindMechanism)
 	{
 		// Puxar para si: a mão a traz até perto do corpo, e um passo para trás a deixa passar.

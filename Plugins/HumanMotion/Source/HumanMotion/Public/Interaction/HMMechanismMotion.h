@@ -54,7 +54,7 @@ struct HUMANMOTION_API FHMMechanismSettings
 
 	/** Fração mínima do curso para a manipulação contar como feita, se a mão precisar soltar antes. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mechanism", meta = (ClampMin = "0", ClampMax = "1"))
-	float MinUsefulFraction = 0.1f;
+	float MinUsefulFraction = 0.05f;
 };
 
 /** Como pegar uma peça cuja forma não basta para decidir. No referencial dela. */

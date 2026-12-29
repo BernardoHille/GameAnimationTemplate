@@ -17,6 +17,8 @@ namespace HumanMotion::MechanismPrivate
 	constexpr float CharacterSkin = 1.5f;
 	/** Amostras do arco ao procurar o que está no caminho. */
 	constexpr int32 SweepSamples = 7;
+	/** Folga entre portas vizinhas. cm. */
+	constexpr double NeighbourGap = 2.5;
 	/** Da borda ao meio da mão. cm. */
 	constexpr double HandInset = 7.0;
 	constexpr double LeafInset = 0.17;
@@ -64,6 +66,7 @@ void UHMMechanismComponent::Setup(USceneComponent* NewMoved)
 		Moved->SetMobility(EComponentMobility::Movable);
 	}
 	Neighbours.Reset();
+	CloseNeighbours.Reset();
 	TArray<UPrimitiveComponent*, TInlineAllocator<4>> Solids;
 	GetSolids(Solids);
 	for (UPrimitiveComponent* Solid : Solids)
@@ -80,6 +83,23 @@ void UHMMechanismComponent::Setup(USceneComponent* NewMoved)
 		for (const FOverlapResult& Entry : Found)
 		{
 			Neighbours.AddUnique(Entry.Component);
+		}
+		// Portas de um mesmo armário têm folga de milímetros e se roçam no giro. Só contam como vizinhas enquanto estão em repouso: aberta, a do
+		// lado barra o caminho como qualquer outra coisa.
+		for (const FVector& Way : { FVector::XAxisVector, FVector::YAxisVector, FVector::ZAxisVector })
+		{
+			for (const double Side : { -HumanMotion::MechanismPrivate::NeighbourGap, HumanMotion::MechanismPrivate::NeighbourGap })
+			{
+				Found.Reset();
+				GetWorld()->ComponentOverlapMulti(Found, Solid, Solid->GetComponentLocation() + Solid->GetComponentQuat().RotateVector(Way * Side), Solid->GetComponentQuat(), Params, Objects);
+				for (const FOverlapResult& Entry : Found)
+				{
+					if (const UPrimitiveComponent* Other = Entry.Component.Get(); Other && !Neighbours.Contains(Entry.Component))
+					{
+						CloseNeighbours.FindOrAdd(Entry.Component, Other->GetComponentTransform());
+					}
+				}
+			}
 		}
 	}
 }
@@ -186,6 +206,10 @@ EHMMechanismBlock UHMMechanismComponent::FindBlock(double Position, const AActor
 			UPrimitiveComponent* Other = Entry.Component.Get();
 			AActor* Actor = Entry.GetActor();
 			if (!Other || !Actor || Neighbours.Contains(Entry.Component))
+			{
+				continue;
+			}
+			if (const FTransform* AtRest = CloseNeighbours.Find(Entry.Component); AtRest && AtRest->Equals(Other->GetComponentTransform(), 0.1))
 			{
 				continue;
 			}

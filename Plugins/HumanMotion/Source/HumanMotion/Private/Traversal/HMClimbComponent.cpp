@@ -29,6 +29,7 @@ namespace HumanMotion::ClimbPrivate
 	/** Desvio entre a cápsula e o corpo a partir do qual ele espera por ela. cm. */
 	constexpr double CapsuleSlack = 14.0;
 	constexpr float ApproachTimeout = 7.0f;
+	constexpr double LostContact = 6.0;
 	constexpr float BlockedTimeout = 4.0f;
 	constexpr double MaxApproachHeight = 45.0;
 
@@ -344,7 +345,8 @@ void UHMClimbComponent::BeginClimb()
 	{
 		FHMBodyControlRequest Request;
 		Request.Region = Regions[Part];
-		Request.Mode = EHMBodyControlMode::Override;
+		// A coluna contém os braços e a cabeça: um segundo dono dela esperaria por eles para sempre. Como soma, os três convivem.
+		Request.Mode = Regions[Part] == EHMBodyRegion::Spine ? EHMBodyControlMode::Additive : EHMBodyControlMode::Override;
 		Request.Priority = BodyPriority;
 		Request.BlendInTime = BlendIn;
 		Request.BlendOutTime = BlendOut;
@@ -550,6 +552,13 @@ void UHMClimbComponent::MeasureContacts()
 		++Num;
 		Mean = static_cast<float>(Sum / Num);
 		Max = FMath::Max(Max, static_cast<float>(Error));
+		// Contato que se perde é defeito do plano ou da pose: o registro diz em que ponto dela.
+		if (Error > HumanMotion::ClimbPrivate::LostContact)
+		{
+			UE_LOG(LogHumanMotion, Verbose, TEXT("Escada: membro %d a %.1f cm do apoio, pose %d de %d, fração %.2f, alvo %s, quadril %s (pedido %s), ombro %s."), Limb, Error, Index, Plan.Num(), Alpha,
+				*Frame.InverseTransformPosition(GivenTargets[Limb].GetLocation()).ToCompactString(), *Frame.InverseTransformPosition(Mesh->GetBoneLocation(TEXT("pelvis"))).ToCompactString(),
+				*Pelvis.ToCompactString(), *Frame.InverseTransformPosition(Mesh->GetBoneLocation(Limb % 2 == 0 ? TEXT("upperarm_l") : TEXT("upperarm_r"))).ToCompactString());
+		}
 	}
 }
 

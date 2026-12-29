@@ -172,6 +172,8 @@ private:
 	TWeakObjectPtr<AActor> Blocker;
 	/** Peças móveis e objetos que ela já tocava em repouso: o batente não é um obstáculo. */
 	TArray<TWeakObjectPtr<UPrimitiveComponent>> Neighbours;
+	/** As que a folga deixa separadas em repouso, e onde estavam. */
+	TMap<TWeakObjectPtr<UPrimitiveComponent>, FTransform> CloseNeighbours;
 	FTransform Rest = FTransform::Identity;
 	FHMMechanismMotion Motion;
 	EHMMechanismBlock LastBlock = EHMMechanismBlock::None;

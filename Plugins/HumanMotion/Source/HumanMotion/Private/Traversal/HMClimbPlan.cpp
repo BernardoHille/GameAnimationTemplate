@@ -150,6 +150,12 @@ TArray<FHMClimbPose> HumanMotion::Climb::MakePlan(const FHMLadderShape& Shape, c
 		Pose.Get(EHMClimbLimb::RightFoot) = OnRung(bRightLower ? Lower : Lower - 1, -1.0);
 		Pose.Get(EHMClimbLimb::LeftHand) = GrabHold(FindHold(bRightLower ? Lower : Lower - 1), 1.0, Body.HandSide, Shape, ToWall);
 		Pose.Get(EHMClimbLimb::RightHand) = GrabHold(FindHold(bRightLower ? Lower - 1 : Lower), -1.0, Body.HandSide, Shape, ToWall);
+		if (FindHold(Lower).Kind == EHMClimbHold::Wall || FindHold(Lower - 1).Kind == EHMClimbHold::Wall)
+		{
+			// Sem barra para puxar, o corpo se chega à parede: ela fica atrás dos degraus, e o braço não a alcança de longe.
+			Pose.Pelvis.X -= 4.0;
+			Pose.Pitch = 17.0;
+		}
 		// O pé acha o apoio primeiro; a mão troca quando o peso já está nele.
 		for (const EHMClimbLimb Foot : { EHMClimbLimb::LeftFoot, EHMClimbLimb::RightFoot })
 		{
@@ -187,23 +193,25 @@ TArray<FHMClimbPose> HumanMotion::Climb::MakePlan(const FHMLadderShape& Shape, c
 		Stand.Duration = 0.6;
 		Plan.Add(Stand);
 
-		// Abaixa-se e põe as duas mãos na mureta.
+		// Abaixa-se e põe a mão da frente na mureta; a outra só chega nela com o corpo já por cima.
 		FHMClimbPose Crouch = Stand;
-		Crouch.Pelvis = FVector(FMath::Lerp(Shape.TopStand.X, Middle, 0.30), -8.0, FMath::Min(Ground + 72.0, Top + 40.0));
-		Crouch.Pitch = 58.0;
-		Crouch.Get(EHMClimbLimb::LeftHand) = GrabHold(Rim, 1.0, 44.0, Shape, Forward);
-		Crouch.Get(EHMClimbLimb::RightHand) = GrabHold(Rim, 1.0, 25.0, Shape, Forward);
-		for (const EHMClimbLimb Hand : { EHMClimbLimb::LeftHand, EHMClimbLimb::RightHand })
-		{
-			Crouch.Get(Hand).Arc = FVector::UpVector * 10.0;
-		}
-		Crouch.Duration = 0.75;
+		Crouch.Pelvis = FVector(FMath::Lerp(Shape.TopStand.X, Middle, 0.30), -8.0, FMath::Min(Ground + 64.0, Top + 34.0));
+		Crouch.Pitch = 64.0;
+		Crouch.Get(EHMClimbLimb::LeftHand) = GrabHold(Rim, 1.0, 36.0, Shape, Forward);
+		Crouch.Get(EHMClimbLimb::LeftHand).Arc = FVector::UpVector * 10.0;
+		Crouch.Get(EHMClimbLimb::LeftHand).Begin = 0.15;
+		Crouch.Get(EHMClimbLimb::RightHand).Location = Crouch.Pelvis + FVector(-24.0, 34.0, 2.0);
+		Crouch.Get(EHMClimbLimb::RightHand).Rotation = MakeRotation(FVector(0.2, 0.8, -0.55).GetSafeNormal(), -FVector::UpVector);
+		Crouch.Duration = 0.85;
 		Plan.Add(Crouch);
 
 		// A perna de dentro passa por cima, com o peso nas mãos.
 		FHMClimbPose Straddle = Crouch;
-		Straddle.Pelvis = FVector(Middle + 1.0, -10.0, Top + 24.0);
-		Straddle.Pitch = 46.0;
+		Straddle.Pelvis = FVector(Middle + 1.0, -10.0, Top + 19.0);
+		Straddle.Pitch = 60.0;
+		Straddle.Get(EHMClimbLimb::RightHand) = GrabHold(Rim, 1.0, 17.0, Shape, Forward);
+		Straddle.Get(EHMClimbLimb::RightHand).Arc = FVector::UpVector * 8.0;
+		Straddle.Get(EHMClimbLimb::RightHand).Begin = 0.1;
 		FHMClimbLimb& Leading = Straddle.Get(EHMClimbLimb::LeftFoot);
 		Leading = PlaceFoot(FVector(Shape.EdgeInner + 17.0, 4.0, Top - 46.0), FVector(-0.5, 0.85, -0.25).GetSafeNormal(), false);
 		Leading.Arc = FVector::UpVector * FMath::Max(10.0, Top + EdgeClearance - 0.5 * (Ground + Leading.Location.Z));
@@ -235,7 +243,7 @@ TArray<FHMClimbPose> HumanMotion::Climb::MakePlan(const FHMLadderShape& Shape, c
 		Turned.Get(EHMClimbLimb::RightHand).Arc = FVector::UpVector * 8.0;
 		Turned.Get(EHMClimbLimb::RightHand).Begin = 0.45;
 		Turned.Get(EHMClimbLimb::RightFoot).Begin = 0.0;
-		Turned.Get(EHMClimbLimb::RightFoot).End = 0.8;
+		Turned.Get(EHMClimbLimb::RightFoot).End = 0.9;
 		Turned.Duration = 0.85;
 		Plan.Add(Turned);
 	}
