@@ -59,6 +59,8 @@ namespace HumanMotion::InteractionPrivate
 	constexpr float FloorSearch = 45.0f;
 	/** Desnível entre onde se está e onde se para que não chama atenção: um degrau. cm. */
 	constexpr double MaxCasualStep = 24.0;
+	/** Mais perto do que isto, é o mesmo lugar em que já se falhou. cm. */
+	constexpr double SameStance = 12.0;
 	/** A mão se acomoda antes de fazer força, e insiste um pouco numa peça trancada. s. */
 	constexpr float GripTime = 0.12f;
 	constexpr float RefusedTime = 0.5f;
@@ -292,7 +294,8 @@ void UHMInteractionComponent::Begin(const FHMInteractionPointRef& Target, const 
 	Record = FHMInteractionRecord();
 	Record.Id = ++LastId;
 	Record.Target = Target;
-	PlanPass = 0;
+	ResetPlan();
+	FailedStances.Reset();
 	Record.State = EHMInteractionState::Evaluating;
 	Record.Outcome = EHMInteractionOutcome::InProgress;
 	Record.Priority = NewOptions.Priority;
@@ -731,6 +734,10 @@ void UHMInteractionComponent::Evaluate(const FHMInteractionPointState& Point, fl
 		{
 			return;
 		}
+		if (Record.NumApproaches > 0 && Reason != EHMReachReason::HandBusy && PlanPass == 0)
+		{
+			FailedStances.Add(GetRestingFrame().GetLocation());
+		}
 		if (Record.NumApproaches == 0 && Reason != EHMReachReason::HandBusy)
 		{
 			Record.FirstClass = EHMReachClass::Blocked;
@@ -787,11 +794,24 @@ EHMReachReason UHMInteractionComponent::StartReach(const FHMInteractionPointStat
 	return EHMReachReason::None;
 }
 
+void UHMInteractionComponent::ResetPlan()
+{
+	PlanPass = 0;
+	PlanVerdict = EHMReachReason::None;
+	bStayIsBest = false;
+}
+
 EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointState& Point, EHMReachReason InPlace)
 {
 	using namespace HumanMotion::InteractionPrivate;
 	namespace Reaching = HumanMotion::Reach;
 
+	const bool bDeciding = Record.State == EHMInteractionState::Evaluating;
+	if (bDeciding && PlanVerdict != EHMReachReason::None)
+	{
+		// Já se procurou por toda parte, e quem pergunta de novo só quer saber se vale tentar daqui. Procurar outra vez não acabaria nunca.
+		return bStayIsBest && InPlace != EHMReachReason::None ? InPlace : PlanVerdict;
+	}
 	const uint64 StartCycles = FPlatformTime::Cycles64();
 	TRACE_CPUPROFILER_EVENT_SCOPE(HumanMotion::InteractionPlan);
 
@@ -837,6 +857,12 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 	{
 		FVector Floor;
 		FVector FloorNormal;
+		if (FailedStances.ContainsByPredicate([&Candidate](const FVector& Failed) { return FVector::Dist2D(Failed, Candidate.Location) < SameStance; }))
+		{
+			// Já se foi até ali, e na hora não deu: insistir no mesmo lugar daria no mesmo.
+			Candidate.Rejection = EHMReachReason::NoStance;
+			return false;
+		}
 		// Quem já está lá só vai girar: a folga vale para onde se chega, não para onde se está.
 		const bool bHere = Candidate.Distance <= UE_KINDA_SMALL_NUMBER;
 		if (!BodyQueries->FindFloor(Candidate.Location, FloorSearch, FloorSearch, Movement->GetWalkableFloorZ(), Floor, FloorNormal)
@@ -890,9 +916,8 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 	// quadro, e quem já está a caminho não pode esperar.
 	const int32 NumPulls = UE_ARRAY_COUNT(PullShares);
 	const int32 LastPass = Mechanism.IsValid() ? NumPulls + 3 : 1;
-	const bool bOnePerFrame = Record.State == EHMInteractionState::Evaluating;
 	Reaching::FStancePlan Plan;
-	for (int32 Pass = bOnePerFrame ? PlanPass : 0;; ++Pass)
+	for (int32 Pass = bDeciding ? PlanPass : 0;; ++Pass)
 	{
 		// Subir em alguma coisa, só se do chão não deu.
 		bAllowClimbing = Pass > 0;
@@ -918,7 +943,7 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 			PlanPass = 0;
 			break;
 		}
-		if (bOnePerFrame)
+		if (bDeciding)
 		{
 			PlanPass = Pass + 1;
 			LastPlanQueries = BodyQueries->GetNumQueries() + ArmQueries->GetNumQueries();
@@ -935,11 +960,14 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		LogBlockers(Point, *BodyQueries);
 		LogBlockers(Point, *ArmQueries);
 		LogRejections();
-		return Plan.Reason == EHMReachReason::None ? EHMReachReason::NoStance : Plan.Reason;
+		PlanVerdict = Plan.Reason == EHMReachReason::None ? EHMReachReason::NoStance : Plan.Reason;
+		return PlanVerdict;
 	}
-	if (Record.State == EHMInteractionState::Evaluating && Plan.Best.Distance <= UE_KINDA_SMALL_NUMBER && FMath::Abs(Plan.Best.Turn) <= UE_KINDA_SMALL_NUMBER)
+	if (bDeciding && Plan.Best.Distance <= UE_KINDA_SMALL_NUMBER && FMath::Abs(Plan.Best.Turn) <= UE_KINDA_SMALL_NUMBER)
 	{
 		// O melhor lugar é este. Se foi daqui que o braço não passou, não há outro, e o motivo daqui diz mais do que "não há posição".
+		bStayIsBest = true;
+		PlanVerdict = EHMReachReason::NoStance;
 		return InPlace != EHMReachReason::None ? InPlace : EHMReachReason::NoStance;
 	}
 
@@ -1020,7 +1048,7 @@ void UHMInteractionComponent::Approach(const FHMInteractionPointState& Point, fl
 		if (Record.NumApproaches < MaxApproaches)
 		{
 			// De onde parou talvez já alcance, ou haja outro lugar.
-			PlanPass = 0;
+			ResetPlan();
 			Record.State = EHMInteractionState::Evaluating;
 			StateTime = 0.0f;
 		}
@@ -1037,7 +1065,7 @@ void UHMInteractionComponent::Align(const FHMInteractionPointState& Point, float
 	Body->LookAt(Point.World.GetLocation());
 	if (IsSettled())
 	{
-		PlanPass = 0;
+		ResetPlan();
 		Record.State = EHMInteractionState::Evaluating;
 		Evaluate(Point, DeltaTime);
 	}

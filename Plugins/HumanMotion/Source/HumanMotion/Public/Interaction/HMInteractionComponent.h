@@ -323,6 +323,7 @@ private:
 	void RecheckPath(float DeltaTime);
 
 	/** Procura de onde alcançar e sai andando. Devolve o motivo se não há de onde. */
+	void ResetPlan();
 	EHMReachReason PlanApproach(const FHMInteractionPointState& Point, EHMReachReason InPlace = EHMReachReason::NoStance);
 	/** Começa a mover o braço com a mão dada. None se começou. */
 	EHMReachReason StartReach(const FHMInteractionPointState& Point, const FHMBodyReachSolution& Solution);
@@ -414,5 +415,11 @@ private:
 	float LastPlanCostMs = 0.0f;
 	/** Próxima maneira de ficar a tentar. Zero = nenhuma procura em andamento. */
 	int32 PlanPass = 0;
+	/** Por que a procura não achou para onde ir. None = ainda não terminou. */
+	EHMReachReason PlanVerdict = EHMReachReason::None;
+	/** A procura terminou dizendo que o melhor lugar é onde o corpo já está. */
+	bool bStayIsBest = false;
+	/** Lugares a que esta interação já foi e de onde o braço, na hora, não passou. */
+	TArray<FVector, TInlineAllocator<4>> FailedStances;
 	float LastTickCostMs = 0.0f;
 };
