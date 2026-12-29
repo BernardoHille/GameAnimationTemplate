@@ -27,6 +27,7 @@ public class HumanMotion : ModuleRules
 			"ImageCore",
 			"InputCore",
 			"Json",
+			"MotionWarping",
 			"RenderCore",
 			"RHI",
 			"Slate",
