@@ -43,6 +43,22 @@ void FHMMechanismMotion::Drive(double Goal, double Speed, double Acceleration, b
 	});
 }
 
+bool FHMMechanismMotion::Push(const FHMMechanismSettings& Settings, double Goal, double DeltaTime)
+{
+	const double Left = Goal - Position;
+	const double Direction = FMath::Sign(Left);
+	const double Needed = FMath::Min(FMath::Sqrt(2.0 * Settings.Friction * FMath::Abs(Left)), static_cast<double>(Settings.DriveSpeed));
+	const double Speed = Velocity * Direction;
+	if (Speed >= Needed || DeltaTime <= 0.0)
+	{
+		return false;
+	}
+	const double Next = FMath::Min(Speed + Settings.DriveAcceleration * DeltaTime, Needed);
+	Position += Direction * 0.5 * (Speed + Next) * DeltaTime;
+	Velocity = Direction * Next;
+	return true;
+}
+
 void FHMMechanismMotion::Coast(const FHMMechanismSettings& Settings, double Range, double DeltaTime)
 {
 	using namespace HumanMotion::MechanismPrivate;

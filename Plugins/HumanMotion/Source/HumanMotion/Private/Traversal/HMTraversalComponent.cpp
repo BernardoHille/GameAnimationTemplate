@@ -51,8 +51,12 @@ FHMObstacle UHMTraversalComponent::Look(FVector Direction) const
 const FHMTraversalAnimation* UHMTraversalComponent::Choose(const FHMObstacle& Obstacle, float Speed) const
 {
 	const FHMTraversalAnimation* Best = nullptr;
+	if (!Set)
+	{
+		return Best;
+	}
 	double BestScore = UE_DOUBLE_BIG_NUMBER;
-	for (const FHMTraversalAnimation& Animation : Set ? Set->Animations : TArray<FHMTraversalAnimation>())
+	for (const FHMTraversalAnimation& Animation : Set->Animations)
 	{
 		const auto IsIn = [](const FVector2D& Range, double Value) { return Value >= Range.X && Value <= Range.Y; };
 		if (!Animation.Montage || Animation.Kind != Obstacle.Kind || !IsIn(Animation.Height, Obstacle.Height) || !IsIn(Animation.Speed, Speed)

@@ -60,7 +60,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HumanMotion|Mechanism")
 	bool bRestIsOpen = false;
 
-	/** Vaivém: a partir do repouso, abre para o lado oposto ao de quem a toca. */
+	/** Vaivém: a partir do repouso, abre para o lado oposto ao de quem a toca, e cede a quem anda contra ela. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "HumanMotion|Mechanism")
 	bool bSwingsBothWays = false;
 
@@ -82,8 +82,9 @@ public:
 	/**
 	 * Põe um ponto de contato em cada face da peça que se possa tocar, medido na própria colisão: na borda oposta ao eixo numa porta, no meio
 	 * da frente numa gaveta. Substitui os do alvo. Devolve quantos encontrou.
+	 * @param Hint	Para a peça que a forma não resolve: uma tampa pesada que se pega pela borda, por exemplo.
 	 */
-	int32 BuildContactPoints(UHMInteractionTargetComponent& Target, double Height = 105.0) const;
+	int32 BuildContactPoints(UHMInteractionTargetComponent& Target, double Height = 105.0, const FHMContactHint& Hint = FHMContactHint()) const;
 
 	// --- Mão ---
 
@@ -98,8 +99,8 @@ public:
 	 * @param Contact	Ponto tocado, no mundo.
 	 */
 	EHMMechanismBlock Drive(const FVector& Contact, double Grip, double DeltaTime);
-	/** Solta: segue com a velocidade que tinha. */
-	void EndDrive();
+	/** Solta: segue com a velocidade que tinha. bPush: larga dando o impulso que a leva até PushFraction. Falso = a mão só a perdeu. */
+	void EndDrive(bool bPush = false);
 	bool IsDriven() const { return bDriven; }
 	/** Meta da manipulação em andamento, ou da última. */
 	double GetDriveGoal() const { return DriveGoal; }
@@ -111,6 +112,8 @@ public:
 	// --- Estado ---
 
 	double GetPosition() const { return Motion.Position; }
+	/** Na unidade do curso, por segundo. */
+	double GetVelocity() const { return Motion.Velocity; }
 	double GetFraction() const { return Range > 0.0f ? Motion.Position / Range : 0.0; }
 	/** 0 = fechada, 1 = aberta, seja qual for o repouso. */
 	UFUNCTION(BlueprintPure, Category = "HumanMotion|Mechanism")
@@ -160,6 +163,8 @@ private:
 	FTransform GetTransformAt(double Position) const;
 	/** Aplica Motion, a menos que haja alguma coisa no caminho: então volta para Previous e para. */
 	EHMMechanismBlock Apply(const FHMMechanismMotion& Previous);
+	UFUNCTION()
+	void HandleBodyHit(UPrimitiveComponent* Solid, AActor* Other, UPrimitiveComponent* OtherComponent, FVector Impulse, const FHitResult& Hit);
 	void GetSolids(TArray<UPrimitiveComponent*, TInlineAllocator<4>>& OutSolids) const;
 
 	TWeakObjectPtr<USceneComponent> Moved;
@@ -174,6 +179,13 @@ private:
 	double DriveGoal = 0.0;
 	/** Pedido de MoveTo em andamento. Negativo = nenhum. */
 	double SelfGoal = -1.0;
+	double PushGoal = -1.0;
+	/** Há quanto tempo alguém está no caminho do impulso. */
+	double HeldUpTime = 0.0;
+	/** Corpo que anda contra uma folha de vaivém: para onde, a que velocidade, e por quanto tempo ainda. */
+	double BodyGoal = 0.0;
+	double BodySpeed = 0.0;
+	double BodyTime = 0.0;
 	bool bDriven = false;
 	bool bReady = false;
 };

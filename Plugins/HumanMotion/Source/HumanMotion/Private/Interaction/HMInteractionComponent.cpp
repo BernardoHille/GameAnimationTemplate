@@ -67,6 +67,14 @@ namespace HumanMotion::InteractionPrivate
 	constexpr double ReleaseLead = 0.10;
 	/** Peça parada contra alguma coisa: depois disto a mão desiste. s. */
 	constexpr float ObstructedTimeout = 0.45f;
+	/** A antecedência com que a mão larga se mede pela velocidade da peça, nunca menos que esta parte da pretendida. */
+	constexpr double MinLeadSpeed = 0.2;
+	/** Quanto do curso a mão deve acompanhar, da melhor para a pior, quando a peça vem para o corpo. */
+	constexpr double PullShares[] = { 0.35, 0.25, 0.18, 0.13 };
+	/** Recuo de quem puxou uma peça para si: passo, alcance e direções, a partir de trás. cm e graus. */
+	constexpr double AsideStep = 20.0;
+	constexpr double AsideReach = 120.0;
+	constexpr double AsideTurns[] = { 0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0 };
 	/** Quem abre uma porta para si pode ter de sair de onde ela passa. cm. */
 	constexpr double MechanismTravel = 115.0;
 	constexpr float LargeError = 4.0f;
@@ -692,7 +700,7 @@ void UHMInteractionComponent::Evaluate(const FHMInteractionPointState& Point, fl
 				return;
 			}
 		}
-		else if (bCanMove && Record.NumApproaches == 0 && Mechanism.IsValid() && CheckMechanismStance(GetRestingFrame(), Point) != EHMReachReason::None)
+		else if (bCanMove && Record.NumApproaches == 0 && Mechanism.IsValid() && CheckMechanismStance(GetRestingFrame(), Point, 0.75 * Mechanism->Settings.ReleaseFraction, true) != EHMReachReason::None)
 		{
 			// Daqui se toca a peça, mas não se acompanha o movimento dela, ou ela bateria no corpo.
 			if (PlanApproach(Point) == EHMReachReason::None)
@@ -751,6 +759,7 @@ EHMReachReason UHMInteractionComponent::StartReach(const FHMInteractionPointStat
 	if (Reason != EHMReachReason::None)
 	{
 		WarnIfExhausted(Queries);
+		LogBlockers(Point, Queries);
 		return Reason;
 	}
 	const int32 Id = Record.Id;
@@ -813,22 +822,24 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 	const UCharacterMovementComponent* Movement = Character->GetCharacterMovement();
 	const FVector Feet = Frame.GetLocation();
 	const AActor* TargetActor = Record.Target.Target->GetOwner();
-	FHMSpatialQueries BodyQueries = Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget);
-	FHMSpatialQueries ArmQueries = Awareness->MakeQueries(Awareness->SightChannel, PlanBudget);
+	TOptional<FHMSpatialQueries> BodyQueries(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
+	TOptional<FHMSpatialQueries> ArmQueries(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
 	bool bMindMechanism = Mechanism.IsValid();
+	double Follow = bMindMechanism ? 0.75 * Mechanism->Settings.ReleaseFraction : 0.0;
+	bool bClear = true;
 	const auto Validate = [&](Reaching::FStance& Candidate)
 	{
 		FVector Floor;
 		FVector FloorNormal;
 		// Quem já está lá só vai girar: a folga vale para onde se chega, não para onde se está.
 		const bool bHere = Candidate.Distance <= UE_KINDA_SMALL_NUMBER;
-		if (!BodyQueries.FindFloor(Candidate.Location, FloorSearch, FloorSearch, Movement->GetWalkableFloorZ(), Floor, FloorNormal)
-			|| (!bHere && !BodyQueries.HasRoom(Floor, Radius + Settings.BodyClearance, HalfHeight)))
+		if (!BodyQueries->FindFloor(Candidate.Location, FloorSearch, FloorSearch, Movement->GetWalkableFloorZ(), Floor, FloorNormal)
+			|| (!bHere && !BodyQueries->HasRoom(Floor, Radius + Settings.BodyClearance, HalfHeight)))
 		{
 			Candidate.Rejection = EHMReachReason::NoStance;
 			return false;
 		}
-		if (!bHere && !BodyQueries.IsPathClear(Feet, Floor, Radius, HalfHeight, Movement->MaxStepHeight))
+		if (!bHere && !BodyQueries->IsPathClear(Feet, Floor, Radius, HalfHeight, Movement->MaxStepHeight))
 		{
 			Candidate.Rejection = EHMReachReason::PathObstructed;
 			return false;
@@ -848,14 +859,14 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		}
 		if (bMindMechanism)
 		{
-			Candidate.Rejection = CheckMechanismStance(There, Point);
+			Candidate.Rejection = CheckMechanismStance(There, Point, Follow, bClear);
 			if (Candidate.Rejection != EHMReachReason::None)
 			{
 				return false;
 			}
 		}
 		Reaching::FHandPath Path;
-		Candidate.Rejection = Body->PlanPathFrom(There, Request.Goal, Candidate.Reach, ArmQueries, TargetActor, StanceDetours, Path);
+		Candidate.Rejection = Body->PlanPathFrom(There, Request.Goal, Candidate.Reach, *ArmQueries, TargetActor, StanceDetours, Path);
 		if (Candidate.Rejection == EHMReachReason::PathObstructed)
 		{
 			// Para a busca, esse motivo é o do caminho dos pés; o da mão é do braço, e a outra ainda pode passar.
@@ -866,16 +877,43 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 	Reaching::FStancePlan Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
 	if (!Plan.bFound && bMindMechanism)
 	{
+		// Puxar para si: a mão a traz até perto do corpo, e um passo para trás a deixa passar.
+		bClear = false;
+		for (const double Share : PullShares)
+		{
+			Follow = Share;
+			BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
+			ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
+			Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+			if (Plan.bFound)
+			{
+				break;
+			}
+		}
+	}
+	if (!Plan.bFound && bMindMechanism)
+	{
+		// Basta estar fora do caminho dela: a mão a leva até onde alcança, e o impulso faz o resto.
+		Follow = 0.0;
+		bClear = true;
+		BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
+		ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
+		Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
+	}
+	if (!Plan.bFound && bMindMechanism)
+	{
 		// Num canto apertado não há lugar ideal. A peça anda até onde a mão for, ou até encostar em alguém, e para.
 		bMindMechanism = false;
 		Plan = Reaching::PlanStance(Request, Validate, bRecordStances ? &StanceCandidates : nullptr);
 	}
-	LastPlanQueries = BodyQueries.GetNumQueries() + ArmQueries.GetNumQueries();
+	LastPlanQueries = BodyQueries->GetNumQueries() + ArmQueries->GetNumQueries();
 	LastPlanCostMs = static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - StartCycles));
 	if (!Plan.bFound)
 	{
-		WarnIfExhausted(BodyQueries);
-		WarnIfExhausted(ArmQueries);
+		WarnIfExhausted(*BodyQueries);
+		WarnIfExhausted(*ArmQueries);
+		LogBlockers(Point, *BodyQueries);
+		LogBlockers(Point, *ArmQueries);
 		return Plan.Reason == EHMReachReason::None ? EHMReachReason::NoStance : Plan.Reason;
 	}
 	if (Record.State == EHMInteractionState::Evaluating && Plan.Best.Distance <= UE_KINDA_SMALL_NUMBER && FMath::Abs(Plan.Best.Turn) <= UE_KINDA_SMALL_NUMBER)
@@ -884,6 +922,11 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		return InPlace != EHMReachReason::None ? InPlace : EHMReachReason::NoStance;
 	}
 
+	if (FHMSpatialQueries::IsLoggingBlockers())
+	{
+		UE_LOG(LogHumanMotion, Log, TEXT("%s: posição %s, frente %.0f, a %.0f cm. Acompanha %.2f do curso%s"), *Record.Target.Point.ToString(), *Plan.Best.Location.ToCompactString(), Plan.Best.Yaw,
+			Plan.Best.Distance, Follow, Mechanism.IsValid() && !bMindMechanism ? TEXT(", sem posição livre dela") : TEXT(""));
+	}
 	FHMPreciseMoveRequest Move;
 	Move.Location = FVector2D(Plan.Best.Location);
 	Move.Yaw = Plan.Best.Yaw;
@@ -986,7 +1029,7 @@ void UHMInteractionComponent::Align(const FHMInteractionPointState& Point, float
 	}
 }
 
-EHMReachReason UHMInteractionComponent::CheckMechanismStance(const FTransform& Frame, const FHMInteractionPointState& Point) const
+EHMReachReason UHMInteractionComponent::CheckMechanismStance(const FTransform& Frame, const FHMInteractionPointState& Point, double Follow, bool bClear) const
 {
 	const UHMMechanismComponent* Part = Mechanism.Get();
 	if (!Part || Part->Hold != EHMMechanismBlock::None)
@@ -996,12 +1039,17 @@ EHMReachReason UHMInteractionComponent::CheckMechanismStance(const FTransform& F
 	}
 	const UCapsuleComponent* Capsule = Character->GetCapsuleComponent();
 	const double Goal = Part->GetGoal();
-	if (Part->IsInSweep(Frame.GetLocation(), Capsule->GetScaledCapsuleRadius() + 1.0, Capsule->GetScaledCapsuleHalfHeight(), Goal))
+	const double Clear = bClear ? Goal : FMath::Lerp(Part->GetPosition(), Goal, Follow + 0.04);
+	if (Part->IsInSweep(Frame.GetLocation(), Capsule->GetScaledCapsuleRadius() + 1.0, Capsule->GetScaledCapsuleHalfHeight(), Clear))
 	{
 		return EHMReachReason::BodyObstructed;
 	}
+	if (Follow <= 0.0)
+	{
+		return EHMReachReason::None;
+	}
 	FHMInteractionPointState Later = Point;
-	Later.World = Part->Predict(Point.World, FMath::Lerp(Part->GetPosition(), Goal, 0.75 * Part->Settings.ReleaseFraction));
+	Later.World = Part->Predict(Point.World, FMath::Lerp(Part->GetPosition(), Goal, Follow));
 	const FHMBodyReachSolution End = Body->EvaluateFrom(Frame, Later.MakeGoal(), HandRule);
 	return End.IsReachable() ? EHMReachReason::None : End.Reason;
 }
@@ -1073,12 +1121,18 @@ bool UHMInteractionComponent::Manipulate(FHMInteractionPointState& Point, float 
 
 	// A peça leva a mão até onde o braço vai. Quem solta pouco antes disso nunca a perde.
 	const double Direction = FMath::Sign(Part->GetDriveGoal() - Part->GetPosition());
-	const double Lead = Part->Settings.DriveSpeed * ReleaseLead;
+	const double Lead = FMath::Max(FMath::Abs(Part->GetVelocity()), MinLeadSpeed * Part->Settings.DriveSpeed) * ReleaseLead;
 	FHMInteractionPointState Next = Point;
 	Next.World = Part->Predict(Point.World, Part->GetPosition() + Direction * Lead);
 	const FHMBodyReachSolution Ahead = Body->Evaluate(Next.MakeGoal(), Record.Hand == EHMHand::Left ? EHMHandRule::OnlyLeft : EHMHandRule::OnlyRight);
 	if (!Ahead.IsReachable())
 	{
+		if (FHMSpatialQueries::IsLoggingBlockers())
+		{
+			const FTransform Frame = GetRestingFrame();
+			UE_LOG(LogHumanMotion, Log, TEXT("%s: o braço não segue além de %.2f do curso. Corpo em %s, frente %.0f, mão em %s, seguinte %s, %d aproximações"), *Record.Target.Point.ToString(),
+				Part->GetFraction(), *Frame.GetLocation().ToCompactString(), Frame.Rotator().Yaw, *Point.World.GetLocation().ToCompactString(), *Next.World.GetLocation().ToCompactString(), Record.NumApproaches);
+		}
 		LetGo(Ahead.Reason);
 		return false;
 	}
@@ -1090,6 +1144,13 @@ bool UHMInteractionComponent::Manipulate(FHMInteractionPointState& Point, float 
 	// O que a mão causou deixa de contar como afastamento do alvo.
 	ReachStart += Part->Carry(Held, Before, Part->GetPosition()).GetLocation() - Held.GetLocation();
 	ObstructedTime = Block != EHMMechanismBlock::None ? ObstructedTime + DeltaTime : 0.0f;
+	if (Block == EHMMechanismBlock::Character && Part->GetBlocker() == GetOwner())
+	{
+		// Puxou até a peça encostar no próprio corpo: larga, dá um passo para trás e ela termina sozinha.
+		Record.ReleaseFraction = static_cast<float>(Part->GetFraction());
+		Finish(EHMInteractionOutcome::Completed, EHMReachReason::None);
+		return false;
+	}
 	if (ObstructedTime > ObstructedTimeout)
 	{
 		LetGo(EHMReachReason::TargetObstructed);
@@ -1275,13 +1336,15 @@ void UHMInteractionComponent::Finish(EHMInteractionOutcome Outcome, EHMReachReas
 	Record.Outcome = Outcome;
 	Record.Reason = Reason;
 	Record.Elapsed = static_cast<float>(GetWorld()->GetTimeSeconds() - Record.StartTime);
+	const UHMMechanismComponent* Pushed = nullptr;
 	if (bDriving)
 	{
 		bDriving = false;
 		if (UHMMechanismComponent* Part = Mechanism.Get())
 		{
+			Pushed = Outcome == EHMInteractionOutcome::Completed ? Part : nullptr;
 			Record.ReleaseFraction = static_cast<float>(Part->GetFraction());
-			Part->EndDrive();
+			Part->EndDrive(Outcome == EHMInteractionOutcome::Completed);
 		}
 	}
 	// O corpo primeiro: um aviso ao alvo pode destruí-lo, e até este personagem.
@@ -1322,6 +1385,10 @@ void UHMInteractionComponent::Finish(EHMInteractionOutcome Outcome, EHMReachReas
 	{
 		Record.State = EHMInteractionState::Idle;
 	}
+	if (Pushed && !bUrgent)
+	{
+		StepAside(*Pushed);
+	}
 	if (Awareness.IsValid())
 	{
 		Awareness->SetInteracting(false);
@@ -1334,6 +1401,60 @@ void UHMInteractionComponent::Finish(EHMInteractionOutcome Outcome, EHMReachReas
 	const FHMInteractionRecord Final = Record;
 	EndContact();
 	(Outcome == EHMInteractionOutcome::Completed ? OnInteractionCompleted : Outcome == EHMInteractionOutcome::Cancelled ? OnInteractionCancelled : OnInteractionFailed).Broadcast(Final);
+}
+
+void UHMInteractionComponent::StepAside(const UHMMechanismComponent& Part)
+{
+	using namespace HumanMotion::InteractionPrivate;
+
+	if (!Locomotion.IsValid() || !Awareness.IsValid())
+	{
+		return;
+	}
+	const UCapsuleComponent* Capsule = Character->GetCapsuleComponent();
+	const double Radius = Capsule->GetScaledCapsuleRadius();
+	const double HalfHeight = Capsule->GetScaledCapsuleHalfHeight();
+	const FVector Feet = Character->GetActorLocation() - FVector(0.0, 0.0, HalfHeight);
+	const double Goal = Part.GetDriveGoal();
+	if (!Part.IsInSweep(Feet, Radius + 1.0, HalfHeight, Goal))
+	{
+		return;
+	}
+	// Quem puxa uma porta para si recua para ela passar. O recuo mais curto que a libere e que caiba no lugar.
+	FHMSpatialQueries Queries = Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget);
+	const float StepHeight = Character->GetCharacterMovement()->MaxStepHeight;
+	const double Yaw = Character->GetActorRotation().Yaw;
+	for (double Distance = AsideStep; Distance <= AsideReach; Distance += AsideStep)
+	{
+		for (const double Turn : AsideTurns)
+		{
+			const FVector Place = Feet + FRotator(0.0, Yaw + 180.0 + Turn, 0.0).Vector() * Distance;
+			FVector Floor;
+			FVector Normal;
+			if (!Part.IsInSweep(Place, Radius + 2.0, HalfHeight, Goal) && Queries.FindFloor(Place, StepHeight, StepHeight, Character->GetCharacterMovement()->GetWalkableFloorZ(), Floor, Normal)
+				&& Queries.HasRoom(Floor, static_cast<float>(Radius) + 1.0f, static_cast<float>(HalfHeight))
+				&& Queries.IsPathClear(Feet, Floor, static_cast<float>(Radius), static_cast<float>(HalfHeight), StepHeight))
+			{
+				FHMPreciseMoveRequest Move;
+				Move.Location = FVector2D(Floor);
+				Move.Yaw = Yaw;
+				Move.LocationTolerance = 6.0;
+				Move.StepDistance = AsideReach + 1.0;
+				Move.TimeLimit = 2.5;
+				Locomotion->MoveTo(Move, GetProfile().Approach.CancelInput);
+				return;
+			}
+		}
+	}
+}
+
+void UHMInteractionComponent::LogBlockers(const FHMInteractionPointState& Point, const FHMSpatialQueries& Queries) const
+{
+	if (const FString Text = Queries.DescribeBlockers(); !Text.IsEmpty())
+	{
+		const FHMReachGoal Goal = Point.MakeGoal();
+		UE_LOG(LogHumanMotion, Log, TEXT("%s, em %s com normal %s: %s"), *Point.Point.Id.ToString(), *Goal.Location.ToCompactString(), *Goal.Normal.ToCompactString(), *Text);
+	}
 }
 
 void UHMInteractionComponent::WarnIfExhausted(const FHMSpatialQueries& Queries) const

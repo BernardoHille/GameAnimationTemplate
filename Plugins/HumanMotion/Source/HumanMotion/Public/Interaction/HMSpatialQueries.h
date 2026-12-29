@@ -47,6 +47,9 @@ public:
 	/** Se dado, cada consulta é registrada. */
 	TArray<FHMSpatialQueryRecord>* Records = nullptr;
 
+	/** Quem bloqueou, e quantas vezes. Só com HumanMotion.Interaction.LogBlockers. */
+	FString DescribeBlockers() const;
+
 	/**
 	 * O ponto pode ser visto de From? O próprio objeto do alvo não o esconde, a não ser que a superfície seja em pé e esteja virada para o
 	 * outro lado. Vazio = sem orçamento.
@@ -58,6 +61,7 @@ public:
 
 	/** A cápsula cabe em pé com os pés em Feet? */
 	bool HasRoom(const FVector& Feet, float Radius, float HalfHeight);
+	static bool IsLoggingBlockers();
 
 	/** A cápsula vai em linha reta de A a B, ambos pés no piso? Sobe e desce o que MaxStep permite. */
 	bool IsPathClear(const FVector& FeetA, const FVector& FeetB, float Radius, float HalfHeight, float MaxStep);
@@ -83,6 +87,7 @@ private:
 	/** Um segmento com espessura. */
 	bool OverlapLimb(const FVector& Start, const FVector& End, float Radius, const AActor* AlsoIgnored);
 	bool Spend();
+	void NoteBlocker(const UPrimitiveComponent* Component);
 
 	const UWorld& World;
 	FCollisionQueryParams Params;
@@ -90,6 +95,7 @@ private:
 	int32 Budget = 0;
 	int32 NumQueries = 0;
 	bool bExhausted = false;
+	TMap<FString, int32> Blockers;
 };
 
 /** Um alcance completo, do começo ao contato, para ser conferido contra a geometria. Tudo no mundo. */

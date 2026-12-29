@@ -316,7 +316,8 @@ private:
 	/** A mão larga a peça: bem, se já a levou longe o bastante; senão, pelo motivo dado. */
 	void LetGo(EHMReachReason Reason);
 	/** De Frame, a mão acompanha a peça até onde precisa, e o corpo fica fora do caminho dela? None = sim. */
-	EHMReachReason CheckMechanismStance(const FTransform& Frame, const FHMInteractionPointState& Point) const;
+	EHMReachReason CheckMechanismStance(const FTransform& Frame, const FHMInteractionPointState& Point, double Follow, bool bClear) const;
+	void StepAside(const UHMMechanismComponent& Part);
 
 	/** Algumas vezes por segundo, procura o que surgiu entre o corpo e o alvo. */
 	void RecheckPath(float DeltaTime);
@@ -340,6 +341,7 @@ private:
 	/** Desiste do pedido que espera a vez, avisando. */
 	void DropPending(EHMReachReason Reason);
 	void WarnIfExhausted(const FHMSpatialQueries& Queries) const;
+	void LogBlockers(const FHMInteractionPointState& Point, const FHMSpatialQueries& Queries) const;
 	void EndContact();
 	/** Único fim de uma interação. */
 	void Finish(EHMInteractionOutcome Outcome, EHMReachReason Reason, bool bUrgent = false);

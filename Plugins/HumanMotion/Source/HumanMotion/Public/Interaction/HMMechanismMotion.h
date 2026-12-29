@@ -48,9 +48,32 @@ struct HUMANMOTION_API FHMMechanismSettings
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mechanism", meta = (ClampMin = "0.05", ClampMax = "1"))
 	float ReleaseFraction = 0.55f;
 
+	/** Até onde o impulso final, de quem larga a peça de propósito, tenta levá-la. Zero = só solta. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mechanism", meta = (ClampMin = "0", ClampMax = "1"))
+	float PushFraction = 0.94f;
+
 	/** Fração mínima do curso para a manipulação contar como feita, se a mão precisar soltar antes. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Mechanism", meta = (ClampMin = "0", ClampMax = "1"))
-	float MinUsefulFraction = 0.18f;
+	float MinUsefulFraction = 0.1f;
+};
+
+/** Como pegar uma peça cuja forma não basta para decidir. No referencial dela. */
+USTRUCT(BlueprintType)
+struct HUMANMOTION_API FHMContactHint
+{
+	GENERATED_BODY()
+
+	/** Desvio do lugar que a forma escolheria. cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Contact")
+	FVector Offset = FVector::ZeroVector;
+
+	/** Normal da face a tocar. Zero = a que a forma sugere, dos dois lados. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Contact")
+	FVector Face = FVector::ZeroVector;
+
+	/** Para onde os dedos apontam. Só com Face. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Contact")
+	FVector Fingers = FVector::ZeroVector;
 };
 
 /**
@@ -64,6 +87,8 @@ struct HUMANMOTION_API FHMMechanismMotion
 
 	/** Conduzida: vai para Goal com velocidade até Speed, limitada pela aceleração. Freia para chegar parada se bStopAtGoal. */
 	void Drive(double Goal, double Speed, double Acceleration, bool bStopAtGoal, double Range, double DeltaTime);
+	/** Impulso de quem larga: acelera até a velocidade que o atrito gastaria até Goal. Falso = já a tem, e a mão terminou. */
+	bool Push(const FHMMechanismSettings& Settings, double Goal, double DeltaTime);
 	/** Solta: atrito e, perto do batente, frenagem. */
 	void Coast(const FHMMechanismSettings& Settings, double Range, double DeltaTime);
 	bool IsMoving() const { return Velocity != 0.0; }

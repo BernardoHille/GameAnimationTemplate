@@ -5,7 +5,8 @@
 #include "Components/PrimitiveComponent.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/World.h"
-#include "GameFramework/Pawn.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "Interaction/HMInteractionTargetComponent.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(HMMechanismComponent)
@@ -18,9 +19,17 @@ namespace HumanMotion::MechanismPrivate
 	constexpr int32 SweepSamples = 7;
 	/** Da borda ao meio da mão. cm. */
 	constexpr double HandInset = 7.0;
+	constexpr double LeafInset = 0.17;
+	constexpr double MaxLeafInset = 16.0;
 	constexpr double TraceReach = 30.0;
 	/** Peça menor que isto é tocada no meio. cm. */
 	constexpr double SmallPart = 24.0;
+	/** Quanto uma peça empurrada espera quem está no caminho sair. s. */
+	constexpr double MaxHeldUp = 2.5;
+	/** Corpo contra uma folha de vaivém: acompanha quem anda, com um limite e uma inércia. graus/s, graus/s², s. */
+	constexpr double MaxBodySpeed = 260.0;
+	constexpr double BodyAcceleration = 1100.0;
+	constexpr double BodyHold = 0.12;
 }
 
 UHMMechanismComponent::UHMMechanismComponent()
@@ -57,8 +66,12 @@ void UHMMechanismComponent::Setup(USceneComponent* NewMoved)
 	Neighbours.Reset();
 	TArray<UPrimitiveComponent*, TInlineAllocator<4>> Solids;
 	GetSolids(Solids);
-	for (const UPrimitiveComponent* Solid : Solids)
+	for (UPrimitiveComponent* Solid : Solids)
 	{
+		if (bSwingsBothWays && Kind == EHMMechanismKind::Hinge)
+		{
+			Solid->OnComponentHit.AddUniqueDynamic(this, &UHMMechanismComponent::HandleBodyHit);
+		}
 		TArray<FOverlapResult> Found;
 		FComponentQueryParams Params(SCENE_QUERY_STAT(HMMechanismRest), GetOwner());
 		FCollisionObjectQueryParams Objects(ECC_WorldDynamic);
@@ -289,7 +302,7 @@ bool UHMMechanismComponent::BeginDrive(AActor* User)
 	DriveStart = Motion.Position;
 	// Quem segura uma peça que ainda andava a detém antes de levá-la.
 	Motion.Velocity = 0.0;
-	SelfGoal = -1.0;
+	SelfGoal = PushGoal = -1.0;
 	Driver = User;
 	bDriven = true;
 	SetComponentTickEnabled(false);
@@ -321,14 +334,17 @@ EHMMechanismBlock UHMMechanismComponent::Drive(const FVector& Contact, double Gr
 	return Apply(Previous);
 }
 
-void UHMMechanismComponent::EndDrive()
+void UHMMechanismComponent::EndDrive(bool bPush)
 {
 	if (!bDriven)
 	{
 		return;
 	}
 	bDriven = false;
-	if (Motion.IsMoving())
+	const double Final = FMath::Lerp(DriveStart, DriveGoal, static_cast<double>(Settings.PushFraction));
+	HeldUpTime = 0.0;
+	PushGoal = bPush && (Final - Motion.Position) * (DriveGoal - DriveStart) > 0.0 ? Final : -1.0;
+	if (Motion.IsMoving() || PushGoal >= 0.0)
 	{
 		SetComponentTickEnabled(true);
 	}
@@ -360,7 +376,7 @@ void UHMMechanismComponent::SetFraction(float NewFraction)
 		return;
 	}
 	bDriven = false;
-	SelfGoal = -1.0;
+	SelfGoal = PushGoal = -1.0;
 	Motion.Position = FMath::Clamp(static_cast<double>(NewFraction), 0.0, 1.0) * Range;
 	Motion.Velocity = 0.0;
 	SetComponentTickEnabled(false);
@@ -377,6 +393,36 @@ void UHMMechanismComponent::MoveTo(float NewFraction)
 		SelfGoal = FMath::Clamp(static_cast<double>(NewFraction), 0.0, 1.0) * Range;
 		SetComponentTickEnabled(true);
 	}
+}
+
+void UHMMechanismComponent::HandleBodyHit(UPrimitiveComponent* Solid, AActor* Other, UPrimitiveComponent* OtherComponent, FVector Impulse, const FHitResult& Hit)
+{
+	using namespace HumanMotion::MechanismPrivate;
+
+	const ACharacter* Character = Cast<ACharacter>(Other);
+	if (!bReady || bDriven || Hold != EHMMechanismBlock::None || !Character)
+	{
+		return;
+	}
+	const FVector Going = Character->GetCharacterMovement()->GetCurrentAcceleration().GetSafeNormal2D();
+	const FVector Arm = FVector::VectorPlaneProject(Hit.ImpactPoint - Rest.GetLocation(), Rest.TransformVectorNoScale(Axis));
+	double Along = (Rest.TransformVectorNoScale(Axis) ^ Arm).GetSafeNormal() | Going;
+	if (FMath::Abs(Along) < 0.2)
+	{
+		return;
+	}
+	if (Along < 0.0 && Motion.Position < 0.02 * Range)
+	{
+		Axis = -Axis;
+		Motion = FHMMechanismMotion();
+		Along = -Along;
+	}
+	BodyGoal = Along > 0.0 ? Range : 0.0;
+	BodySpeed = FMath::Min(MaxBodySpeed, FMath::RadiansToDegrees(Character->GetCharacterMovement()->GetMaxSpeed() * FMath::Abs(Along) / FMath::Max(Arm.Size(), 15.0)));
+	BodyTime = BodyHold;
+	SelfGoal = PushGoal = -1.0;
+	Driver = Other;
+	SetComponentTickEnabled(true);
 }
 
 void UHMMechanismComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
@@ -396,12 +442,28 @@ void UHMMechanismComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 			Motion.Velocity = 0.0;
 		}
 	}
-	else
+	else if (BodyTime > 0.0)
+	{
+		BodyTime -= DeltaTime;
+		Motion.Drive(BodyGoal, BodySpeed, HumanMotion::MechanismPrivate::BodyAcceleration, false, Range, DeltaTime);
+	}
+	else if (PushGoal < 0.0 || !Motion.Push(Settings, PushGoal, DeltaTime))
 	{
 		Motion.Coast(Settings, Range, DeltaTime);
 	}
 	const EHMMechanismBlock Block = Apply(Previous);
-	if (Block == EHMMechanismBlock::None ? !Motion.IsMoving() && SelfGoal < 0.0 : SelfGoal < 0.0)
+	if (Block == EHMMechanismBlock::Character && PushGoal >= 0.0 && HeldUpTime < HumanMotion::MechanismPrivate::MaxHeldUp)
+	{
+		// Encosta em quem puxou e espera o passo para trás.
+		HeldUpTime += DeltaTime;
+		return;
+	}
+	if (Block != EHMMechanismBlock::None)
+	{
+		// O que está no caminho gasta o impulso.
+		PushGoal = -1.0;
+	}
+	if (Block == EHMMechanismBlock::None ? !Motion.IsMoving() && SelfGoal < 0.0 && BodyTime <= 0.0 : SelfGoal < 0.0 && BodyTime <= 0.0)
 	{
 		SetComponentTickEnabled(false);
 		OnSettled.Broadcast(this, Driver.Get());
@@ -410,7 +472,7 @@ void UHMMechanismComponent::TickComponent(float DeltaTime, ELevelTick TickType, 
 
 // --- Pontos de contato ---
 
-int32 UHMMechanismComponent::BuildContactPoints(UHMInteractionTargetComponent& Target, double Height) const
+int32 UHMMechanismComponent::BuildContactPoints(UHMInteractionTargetComponent& Target, double Height, const FHMContactHint& Hint) const
 {
 	using namespace HumanMotion::MechanismPrivate;
 
@@ -460,9 +522,16 @@ int32 UHMMechanismComponent::BuildContactPoints(UHMInteractionTargetComponent& T
 		const double Far = FMath::Abs(Box.Max[Wide]) > FMath::Abs(Box.Min[Wide]) ? Box.Max[Wide] : Box.Min[Wide];
 		if (Size[Wide] > SmallPart)
 		{
-			Place[Wide] = Far - FMath::Sign(Far) * HandInset;
+			// Numa folha inteira a mão fica mais para dentro: rente à borda ela bateria no batente.
+			Place[Wide] = Far - FMath::Sign(Far) * FMath::Clamp(Size[Wide] * LeafInset, HandInset, MaxLeafInset);
 		}
 	}
+	const bool bHinted = !Hint.Face.IsNearlyZero();
+	if (bHinted)
+	{
+		Face = Hint.Face.GetSafeNormal();
+	}
+	Place += Hint.Offset;
 	const FVector WorldCenter = Now.TransformPosition(Place);
 	FVector Wanted = WorldCenter;
 	const double Tall = FMath::Abs(Now.TransformVectorNoScale(FVector(0.0, 0.0, 1.0)).Z) > 0.7 ? Size.Z : 0.0;
@@ -476,7 +545,7 @@ int32 UHMMechanismComponent::BuildContactPoints(UHMInteractionTargetComponent& T
 	TArray<FHMInteractionPoint> Points;
 	const FHMInteractionPoint Pattern = Target.Points.IsEmpty() ? FHMInteractionPoint() : Target.Points[0];
 	const double Depth = FVector::DotProduct(Size, Face.GetAbs());
-	const bool bOneSide = Kind == EHMMechanismKind::Slide && FMath::Abs(Axis.Z) < 0.7 && FMath::Abs(Axis | Face) > 0.7;
+	const bool bOneSide = bHinted || (Kind == EHMMechanismKind::Slide && FMath::Abs(Axis.Z) < 0.7 && FMath::Abs(Axis | Face) > 0.7);
 	for (int32 Side = 0; Side < (bOneSide ? 1 : 2); ++Side)
 	{
 		const FVector Outward = Now.TransformVectorNoScale(Face * (Side == 0 ? 1.0 : -1.0)).GetSafeNormal();
@@ -501,7 +570,9 @@ int32 UHMMechanismComponent::BuildContactPoints(UHMInteractionTargetComponent& T
 		FHMInteractionPoint Point = Pattern;
 		Point.Id = Side == 0 ? TEXT("Frente") : TEXT("Verso");
 		// A normal da peça, e não a do triângulo: um puxador ou uma quina arredondada viraria a palma de lado.
-		const FVector Fingers = FMath::Abs(Outward.Z) < 0.7 ? FVector::UpVector : (Now.GetLocation() - Best.ImpactPoint).GetSafeNormal2D();
+		// Deitada, os dedos apontam para o eixo.
+		const FVector Fingers = bHinted ? Now.TransformVectorNoScale(Hint.Fingers) : FMath::Abs(Outward.Z) < 0.7 ? FVector::UpVector
+			: (Now.GetLocation() - Best.ImpactPoint).GetSafeNormal2D();
 		const FTransform World(FRotationMatrix::MakeFromZX(Outward, Fingers.IsNearlyZero() ? FVector::ForwardVector : Fingers).ToQuat(), Best.ImpactPoint);
 		Point.Transform = World.GetRelativeTransform(Target.GetComponentTransform());
 		Points.Add(Point);
