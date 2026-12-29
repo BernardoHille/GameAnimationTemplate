@@ -292,6 +292,7 @@ void UHMInteractionComponent::Begin(const FHMInteractionPointRef& Target, const 
 	Record = FHMInteractionRecord();
 	Record.Id = ++LastId;
 	Record.Target = Target;
+	PlanPass = 0;
 	Record.State = EHMInteractionState::Evaluating;
 	Record.Outcome = EHMInteractionOutcome::InProgress;
 	Record.Priority = NewOptions.Priority;
@@ -885,44 +886,45 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 		}
 		return Candidate.Rejection == EHMReachReason::None;
 	};
-	Reaching::FStancePlan Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
-	if (!Plan.bFound)
+	// Da melhor maneira de ficar para a mais tolerante. Cada uma custa alguns milissegundos: quem ainda está parado a decidir tenta uma por
+	// quadro, e quem já está a caminho não pode esperar.
+	const int32 NumPulls = UE_ARRAY_COUNT(PullShares);
+	const int32 LastPass = Mechanism.IsValid() ? NumPulls + 3 : 1;
+	const bool bOnePerFrame = Record.State == EHMInteractionState::Evaluating;
+	Reaching::FStancePlan Plan;
+	for (int32 Pass = bOnePerFrame ? PlanPass : 0;; ++Pass)
 	{
-		bAllowClimbing = true;
-		BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
-		ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
-		Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
-	}
-	if (!Plan.bFound && bMindMechanism)
-	{
-		// Puxar para si: a mão a traz até perto do corpo, e um passo para trás a deixa passar.
-		bClear = false;
-		for (const double Share : PullShares)
+		// Subir em alguma coisa, só se do chão não deu.
+		bAllowClimbing = Pass > 0;
+		if (Pass > 1 && Pass < NumPulls + 2)
 		{
-			Follow = Share;
-			BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
-			ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
-			Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
-			if (Plan.bFound)
-			{
-				break;
-			}
+			// Puxar para si: a mão a traz até perto do corpo, e um passo para trás a deixa passar.
+			bClear = false;
+			Follow = PullShares[Pass - 2];
 		}
-	}
-	if (!Plan.bFound && bMindMechanism)
-	{
-		// Basta estar fora do caminho dela: a mão a leva até onde alcança, e o impulso faz o resto.
-		Follow = 0.0;
-		bClear = true;
+		else if (Pass > 1)
+		{
+			// Basta estar fora do caminho dela: a mão a leva até onde alcança, e o impulso faz o resto. Num canto apertado não há nem isso: a
+			// peça anda até onde a mão for, ou até encostar em alguém, e para.
+			bClear = true;
+			Follow = 0.0;
+			bMindMechanism = Pass < LastPass;
+		}
 		BodyQueries.Emplace(Awareness->MakeQueries(Awareness->BodyChannel, PlanBudget));
 		ArmQueries.Emplace(Awareness->MakeQueries(Awareness->SightChannel, PlanBudget));
 		Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
-	}
-	if (!Plan.bFound && bMindMechanism)
-	{
-		// Num canto apertado não há lugar ideal. A peça anda até onde a mão for, ou até encostar em alguém, e para.
-		bMindMechanism = false;
-		Plan = Reaching::PlanStance(Request, Validate, bRecord ? &StanceCandidates : nullptr);
+		if (Plan.bFound || Pass >= LastPass)
+		{
+			PlanPass = 0;
+			break;
+		}
+		if (bOnePerFrame)
+		{
+			PlanPass = Pass + 1;
+			LastPlanQueries = BodyQueries->GetNumQueries() + ArmQueries->GetNumQueries();
+			LastPlanCostMs = static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - StartCycles));
+			return EHMReachReason::None;
+		}
 	}
 	LastPlanQueries = BodyQueries->GetNumQueries() + ArmQueries->GetNumQueries();
 	LastPlanCostMs = static_cast<float>(FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - StartCycles));
@@ -1018,6 +1020,7 @@ void UHMInteractionComponent::Approach(const FHMInteractionPointState& Point, fl
 		if (Record.NumApproaches < MaxApproaches)
 		{
 			// De onde parou talvez já alcance, ou haja outro lugar.
+			PlanPass = 0;
 			Record.State = EHMInteractionState::Evaluating;
 			StateTime = 0.0f;
 		}
@@ -1034,6 +1037,7 @@ void UHMInteractionComponent::Align(const FHMInteractionPointState& Point, float
 	Body->LookAt(Point.World.GetLocation());
 	if (IsSettled())
 	{
+		PlanPass = 0;
 		Record.State = EHMInteractionState::Evaluating;
 		Evaluate(Point, DeltaTime);
 	}

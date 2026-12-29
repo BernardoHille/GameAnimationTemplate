@@ -412,5 +412,7 @@ private:
 	bool bRecordStances = false;
 	int32 LastPlanQueries = 0;
 	float LastPlanCostMs = 0.0f;
+	/** Próxima maneira de ficar a tentar. Zero = nenhuma procura em andamento. */
+	int32 PlanPass = 0;
 	float LastTickCostMs = 0.0f;
 };
