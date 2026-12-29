@@ -21,6 +21,7 @@ Framework de movimento humano em Unreal Engine 5.9, construído sobre o Game Ani
 |---|---|
 | `Plugins/HumanMotion/Source/HumanMotion` | Runtime: locomoção, mecânica corporal, controle corporal, interação, telemetria, análise, HUD, laboratório |
 | `Plugins/HumanMotion/Source/HumanMotion/…/Interaction` | Fase 3: alvos, percepção, avaliador de alcance, posicionamento, trajetória da mão e estados |
+| `Plugins/HumanMotion/Source/HumanMotion/…/Traversal` | Fase 4: escada de mão e travessia de obstáculos. As peças móveis (`HMMechanismComponent`) ficam em `Interaction` |
 | `Plugins/HumanMotion/Source/HumanMotionAnimGraph` | Versão de editor do nó de pose `HM Body Mechanics` |
 | `Plugins/HumanMotion/Source/HumanMotionEditor` | Menu do editor e índices de Pose Search |
 | `Plugins/HumanMotion/Source/HumanMotionTests` | Testes de unidade, 119 testes de movimento, relógio sintético, benchmark |
@@ -28,7 +29,7 @@ Framework de movimento humano em Unreal Engine 5.9, construído sobre o Game Ani
 | `Plugins/HumanMotionGASP` | Integração com o template: personagem, Animation Blueprints, GameMode, perfis de locomoção, estilos de alcance e mapa |
 | `Tools/Unreal` | Scripts Python que rodam dentro do editor |
 | `Tools/HumanMotion` | Relatórios: `hm_report.py` (geral), `hm_pivots.py` (viradas) e `hm_reach.py` (interação). Python puro, sem dependências |
-| `Docs/HumanMotion/Phase2_1` e `Phase3` | Documentação das fases 2.1 e 3 |
+| `Docs/HumanMotion/Phase2_1`, `Phase3` e `Phase4` | Documentação das fases 2.1, 3 e 4 |
 | `Docs/HumanMotion/GIT_WORKFLOW.md` e `RESTORE_INSTRUCTIONS.md` | Fluxo de Git e recuperação do projeto |
 | `Saved/HumanMotion` | Resultados. Não versionado |
 | `Audit/` | Auditoria do template original. Local, não versionada. Leia também `Audit/ERRATA.md` |
@@ -135,11 +136,14 @@ Comentários explicam o porquê, não o quê. Sem pseudocódigo, sem módulo vaz
 - **Agachado**: a fase 3 não o valida. `MoveTo` recusa quem está agachado, e o alcance no lugar não tem teste nessa postura.
 - **Gravações PNG**: a tecla `P` gasta cerca de 1 MB por imagem e já somou 81 GiB no disco do projeto. Converta em vídeo e arquive os frames fora do projeto ao fim da sessão. Ver `03_AnimationLab.md`, em "Vídeo".
 - **Colisão simples**: uma malha sem ela é invisível para a percepção e para o braço, que a atravessa.
+- **Alvo que não abre**: `HumanMotion.Interaction.LogBlockers 1` registra cada lugar tentado e por que não serviu.
 - **`hm_report.py benchmark` com `reach_*`**: não lê os contadores `counter_`. Ver `Phase3/19_Performance.md`.
 
 ## Estado atual
 
-LD04.0 (28/12/2026): projeto consolidado e publicado, com backup completo em disco. A seguir vem a LD04.1, integração piloto de um cenário do jogo *Prazo de Validade*. O HumanMotion continua independente de qualquer cenário.
+O HumanMotion é usado por um jogo que vive em outro repositório, privado, e continua independente de qualquer cenário.
+
+Fase 4 concluída (29/12/2026): peças movidas pela mão, escada de mão e travessia de obstáculos. Leia `Docs/HumanMotion/Phase4/00_MechanismsAndTraversal.md`.
 
 Fases 0 e 1 concluídas e validadas: proteção dos originais, plugins, laboratório, telemetria, testes e baseline.
 
@@ -152,4 +156,4 @@ Fases 2.1 e 3 concluídas, com limitações. No *Realistic*, nenhuma falha funci
 
 Num documento novo, marque com `[[MEDIR: …]]` o número que ainda não existe. Preencha com a medição da versão final, nunca com a de um ensaio.
 
-Os assets são gerados por scripts de `Tools/Unreal`, nesta ordem: `build_integration.py`, `build_lab.py`, `build_locomotion.py` (perfis e conjunto de animações) e `build_interaction.py` (estilos de alcance e componentes da interação). Um valor ajustado à mão no asset se perde na próxima execução: leve-o para o script. Depois de `build_lab.py`, rode `build_locomotion.py` de novo: ele devolve a comparação lado a lado (tecla **G**) ao laboratório. `build_interaction.py` só precisa rodar de novo se um estilo de alcance mudou.
+Os assets são gerados por scripts de `Tools/Unreal`, nesta ordem: `build_integration.py`, `build_lab.py`, `build_locomotion.py` (perfis e conjunto de animações), `build_interaction.py` (estilos de alcance e componentes da interação) e `build_traversal.py` (travessia e escada). Um valor ajustado à mão no asset se perde na próxima execução: leve-o para o script. Depois de `build_lab.py`, rode `build_locomotion.py` de novo: ele devolve a comparação lado a lado (tecla **G**) ao laboratório. `build_interaction.py` só precisa rodar de novo se um estilo de alcance mudou.
