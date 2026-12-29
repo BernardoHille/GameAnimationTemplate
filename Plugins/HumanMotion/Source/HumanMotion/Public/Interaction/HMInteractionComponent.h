@@ -13,6 +13,7 @@ class ACharacter;
 class AController;
 class FHMSpatialQueries;
 class UHMLocomotionComponent;
+class UHMMechanismComponent;
 class UHMReachComponent;
 class UHMReachProfile;
 class UHMSpatialAwarenessComponent;
@@ -128,6 +129,48 @@ struct HUMANMOTION_API FHMInteractionRecord
 
 	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
 	int32 NumContactLosses = 0;
+
+	/** Erro no quadro em que a mão encostou. cm. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float FirstError = 0.0f;
+
+	/** A mão chegou a mover a peça. O que segue é só desse trecho, do começo do movimento até soltar. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	bool bManipulated = false;
+
+	/** Erro da mão enquanto a peça andava com ela: no começo, médio e maior. cm e graus. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float GripError = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float MeanTrackingError = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float MaxTrackingError = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float MeanTrackingAngle = 0.0f;
+
+	/** Maior tempo seguido com a mão a mais de 4 cm do ponto. s. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float SustainedErrorTime = 0.0f;
+
+	/** Quadros conduzindo a peça, e quantos deles com a mão fora da tolerância. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	int32 NumTrackedFrames = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	int32 NumLostFrames = 0;
+
+	/** Duração da manipulação, e a fração do curso em que a peça estava ao começar e ao ser solta. */
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float ManipulationTime = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float StartFraction = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "HumanMotion|Interaction")
+	float ReleaseFraction = 0.0f;
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FHMTargetSelectedSignature, const FHMInteractionPointRef&, Target);
@@ -264,12 +307,24 @@ private:
 	void Evaluate(const FHMInteractionPointState& Point, float DeltaTime);
 	void Approach(const FHMInteractionPointState& Point, float DeltaTime);
 	void Align(const FHMInteractionPointState& Point, float DeltaTime);
-	void Reach(const FHMInteractionPointState& Point, float DeltaTime);
+	void Reach(const FHMInteractionPointState& Seen, float DeltaTime);
+	/**
+	 * Um quadro conduzindo a peça. Ela anda aqui, antes de a mão ler o alvo: os dois são do mesmo quadro. Atualiza Point. Falso se a
+	 * interação terminou.
+	 */
+	bool Manipulate(FHMInteractionPointState& Point, float DeltaTime);
+	/** A mão larga a peça: bem, se já a levou longe o bastante; senão, pelo motivo dado. */
+	void LetGo(EHMReachReason Reason);
+	/** De Frame, a mão acompanha a peça até onde precisa, e o corpo fica fora do caminho dela? None = sim. */
+	EHMReachReason CheckMechanismStance(const FTransform& Frame, const FHMInteractionPointState& Point, double Follow, bool bClear) const;
+	bool IsFailedStance(const FVector& Location) const;
+	void StepAside(const UHMMechanismComponent& Part);
 
 	/** Algumas vezes por segundo, procura o que surgiu entre o corpo e o alvo. */
 	void RecheckPath(float DeltaTime);
 
 	/** Procura de onde alcançar e sai andando. Devolve o motivo se não há de onde. */
+	void ResetPlan();
 	EHMReachReason PlanApproach(const FHMInteractionPointState& Point, EHMReachReason InPlace = EHMReachReason::NoStance);
 	/** Começa a mover o braço com a mão dada. None se começou. */
 	EHMReachReason StartReach(const FHMInteractionPointState& Point, const FHMBodyReachSolution& Solution);
@@ -288,6 +343,9 @@ private:
 	/** Desiste do pedido que espera a vez, avisando. */
 	void DropPending(EHMReachReason Reason);
 	void WarnIfExhausted(const FHMSpatialQueries& Queries) const;
+	/** Com HumanMotion.Interaction.LogBlockers: os lugares tentados e por que cada um não serviu. */
+	void LogRejections() const;
+	void LogBlockers(const FHMInteractionPointState& Point, const FHMSpatialQueries& Queries) const;
 	void EndContact();
 	/** Único fim de uma interação. */
 	void Finish(EHMInteractionOutcome Outcome, EHMReachReason Reason, bool bUrgent = false);
@@ -302,6 +360,8 @@ private:
 	TWeakObjectPtr<UHMSpatialAwarenessComponent> Awareness;
 	TWeakObjectPtr<UHMLocomotionComponent> Locomotion;
 	TWeakObjectPtr<AController> KnownController;
+	/** O que o alvo move, se move alguma coisa. */
+	TWeakObjectPtr<UHMMechanismComponent> Mechanism;
 
 	FHMInteractionRecord Record;
 	FHMInteractionOptions Options;
@@ -324,7 +384,15 @@ private:
 	float FleeingTime = 0.0f;
 	float RecheckTime = 0.0f;
 	int32 NumBlockedChecks = 0;
-	/** Alvo quando a mão partiu, no mundo. */
+	/** A mão conduz a peça agora. */
+	bool bDriving = false;
+	/** A peça não quis andar: a mão só confere e volta. */
+	bool bRefused = false;
+	float ObstructedTime = 0.0f;
+	float LargeErrorTime = 0.0f;
+	double TrackingSum = 0.0;
+	double TrackingAngleSum = 0.0;
+	/** Alvo quando a mão partiu, no mundo. Acompanha o movimento que a própria mão causa: longe dele, quem mexeu no alvo foi outra coisa. */
 	FVector ReachStart = FVector::ZeroVector;
 	double ErrorSum = 0.0;
 	double AngleSum = 0.0;
@@ -346,5 +414,15 @@ private:
 	bool bRecordStances = false;
 	int32 LastPlanQueries = 0;
 	float LastPlanCostMs = 0.0f;
+	/** Próxima maneira de ficar a tentar. Zero = nenhuma procura em andamento. */
+	int32 PlanPass = 0;
+	/** Por que a procura não achou para onde ir. None = ainda não terminou. */
+	EHMReachReason PlanVerdict = EHMReachReason::None;
+	/** A procura terminou dizendo que o melhor lugar é onde o corpo já está. */
+	bool bStayIsBest = false;
+	/** Lugares de onde o braço, na hora, não passou ou perdeu a peça. Valem até se escolher outro alvo. */
+	TArray<FVector, TInlineAllocator<4>> FailedStances;
+	/** A peça que a mão acabou de perder sem a mover. */
+	FHMInteractionPointRef LostTarget;
 	float LastTickCostMs = 0.0f;
 };

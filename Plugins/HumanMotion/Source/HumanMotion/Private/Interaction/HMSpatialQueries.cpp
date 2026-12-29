@@ -5,11 +5,17 @@
 #include "CollisionShape.h"
 #include "Engine/HitResult.h"
 #include "Engine/World.h"
+#include "Engine/OverlapResult.h"
 #include "GameFramework/Actor.h"
+#include "HAL/IConsoleManager.h"
 #include "TwoBoneIK.h"
 
 namespace HumanMotion::SpatialQueriesPrivate
 {
+	/** Para descobrir por que um alvo real é recusado. Custa uma consulta a mais por bloqueio. */
+	bool bLogBlockers = false;
+	FAutoConsoleVariableRef CVarLogBlockers(TEXT("HumanMotion.Interaction.LogBlockers"), bLogBlockers, TEXT("Registra que objetos bloquearam o braço e o corpo."));
+
 	/** A linha de visão termina a esta distância da superfície: o alvo pode ser um botão, e a parede atrás dele não o esconde. cm. */
 	constexpr double SightGap = 2.0;
 	/** Cosseno a partir do qual a superfície conta como virada para o outro lado. Uns 6° de tolerância: os olhos são uma estimativa. */
@@ -169,6 +175,26 @@ FHMSpatialQueries::FHMSpatialQueries(const UWorld& InWorld, TConstArrayView<cons
 	}
 }
 
+void FHMSpatialQueries::NoteBlocker(const UPrimitiveComponent* Component)
+{
+	if (Component)
+	{
+		const AActor* Owner = Component->GetOwner();
+		// A primeira etiqueta diz mais que o nome gerado de um ator de cenário.
+		++Blockers.FindOrAdd(Owner && !Owner->Tags.IsEmpty() ? Owner->Tags[0].ToString() : GetNameSafe(Owner) + TEXT(".") + Component->GetName());
+	}
+}
+
+FString FHMSpatialQueries::DescribeBlockers() const
+{
+	FString Text;
+	for (const TPair<FString, int32>& Entry : Blockers)
+	{
+		Text += FString::Printf(TEXT("%s%s x%d"), Text.IsEmpty() ? TEXT("") : TEXT(", "), *Entry.Key, Entry.Value);
+	}
+	return Text;
+}
+
 bool FHMSpatialQueries::Spend()
 {
 	if (!HasBudget())
@@ -204,6 +230,10 @@ bool FHMSpatialQueries::Sweep(const FVector& Start, const FVector& End, const FC
 	{
 		Run(Params);
 	}
+	if (bBlocked && HumanMotion::SpatialQueriesPrivate::bLogBlockers)
+	{
+		NoteBlocker(OutHit.GetComponent());
+	}
 	if (Records)
 	{
 		Records->Add({ Start, End, Shape.IsLine() ? 0.0f : Shape.GetSphereRadius(), bBlocked });
@@ -223,6 +253,18 @@ bool FHMSpatialQueries::Overlap(const FVector& Center, const FCollisionShape& Sh
 		Query.AddIgnoredActor(AlsoIgnored);
 	}
 	const bool bBlocked = World.OverlapBlockingTestByChannel(Center, Rotation, Channel, Shape, Query);
+	if (bBlocked && HumanMotion::SpatialQueriesPrivate::bLogBlockers)
+	{
+		TArray<FOverlapResult> Found;
+		World.OverlapMultiByChannel(Found, Center, Rotation, Channel, Shape, Query);
+		for (const FOverlapResult& Result : Found)
+		{
+			if (Result.bBlockingHit)
+			{
+				NoteBlocker(Result.GetComponent());
+			}
+		}
+	}
 	if (Records)
 	{
 		const FVector Axis = Shape.IsCapsule() ? Rotation.GetUpVector() * Shape.GetCapsuleAxisHalfLength() : FVector::ZeroVector;
@@ -283,6 +325,11 @@ bool FHMSpatialQueries::FindFloor(const FVector& Point, float Above, float Below
 	OutFloor = Hit.ImpactPoint;
 	OutNormal = Hit.ImpactNormal;
 	return true;
+}
+
+bool FHMSpatialQueries::IsLoggingBlockers()
+{
+	return HumanMotion::SpatialQueriesPrivate::bLogBlockers;
 }
 
 bool FHMSpatialQueries::HasRoom(const FVector& Feet, float Radius, float HalfHeight)

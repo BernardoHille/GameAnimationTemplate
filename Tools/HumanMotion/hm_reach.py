@@ -59,7 +59,7 @@ REASONS = {"None": "", "InvalidData": "dados inválidos", "TargetDisabled": "alv
 	"Occluded": "alvo oculto", "PathObstructed": "caminho obstruído", "ArmObstructed": "braço obstruído", "BodyObstructed": "corpo obstruído",
 	"NoStance": "sem lugar para parar", "ApproachFailed": "aproximação falhou", "TargetMoved": "alvo saiu", "PlayerMoved": "jogador andou",
 	"PlayerCancelled": "jogador cancelou", "Interrupted": "interrompido por outra ação", "Falling": "queda ou pulo", "TimedOut": "tempo esgotado",
-	"MissingRequirement": "falta um requisito", "OutOfView": "fora do campo de visão"}
+	"MissingRequirement": "falta um requisito", "OutOfView": "fora do campo de visão", "TargetLocked": "peça trancada", "TargetObstructed": "peça barrada"}
 CLASSES = {"DirectReach": "só o braço", "UpperBodyReach": "braço e tronco", "FullBodyReach": "corpo inteiro, pés no lugar", "RequiresTurn": "precisa virar",
 	"RequiresStep": "precisa de um passo", "RequiresApproach": "precisa se aproximar", "Blocked": "bloqueado", "OutOfReach": "fora de alcance", "InvalidTarget": "alvo inválido"}
 HANDS = {"Left": "esquerda", "Right": "direita"}

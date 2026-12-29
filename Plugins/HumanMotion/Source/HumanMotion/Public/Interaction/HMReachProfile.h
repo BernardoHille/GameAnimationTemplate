@@ -211,6 +211,13 @@ struct HUMANMOTION_API FHMTargetScoring
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Range", meta = (ClampMin = "5", ClampMax = "180", Units = "deg"))
 	float MaxCameraAngle = 55.0f;
 
+	/**
+	 * Escolhe só pelo centro da tela. Desligado, conta também o desvio visto do corpo, o que evita o vizinho quando a câmera fica longe; de
+	 * perto, porém, quem centra uma gaveta na tela não consegue escolhê-la, porque o ombro da câmera desloca as duas miras.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Range")
+	bool bAimByScreen = false;
+
 	/** Desvio máximo entre a frente do corpo e o alvo, quando a câmera também não olha para ele. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Range", meta = (ClampMin = "5", ClampMax = "180", Units = "deg"))
 	float MaxBodyAngle = 110.0f;

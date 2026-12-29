@@ -193,6 +193,11 @@ public:
 
 	/** Transform de contato de uma mão na pose final: X = dedos, Z = para fora da palma. */
 	bool GetContactTransform(EHMHand Hand, EHMHandContact Contact, FTransform& OutTransform) const;
+	/**
+	 * Preenche em Out o pedido que põe a mão com o contato em World (X = dedos, Z = para fora da palma), para quem conduz os braços por conta
+	 * própria. Falso se o esqueleto não tem essa mão.
+	 */
+	bool MakeHandTarget(EHMHand Hand, EHMHandContact Contact, const FTransform& World, FHMBodyControlTarget& Out) const;
 	/** Onde a mão deveria estar agora, e o caminho até o alvo em amostras. No mundo. */
 	void GetPlannedPath(TArray<FVector>& OutPoints, int32 NumSamples = 16) const;
 	/** Por onde o ponto de contato passou desde o começo, no mundo. */

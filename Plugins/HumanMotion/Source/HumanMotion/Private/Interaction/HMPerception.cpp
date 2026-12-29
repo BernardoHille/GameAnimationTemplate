@@ -358,7 +358,7 @@ namespace HumanMotion::Perception
 			// O centro da tela passa ao lado do corpo quando a câmera fica sobre o ombro: por ele, o escolhido seria o vizinho do alvo que está
 			// à frente. Vale o maior dos dois desvios, o da câmera e o de quem olha do corpo para o mesmo lado que ela.
 			double ViewAngle = GetAngle(View.CameraDirection, Location - View.CameraLocation);
-			if (Candidate.Distance > MinSideDistance && View.CameraDirection.Size2D() > MinSideView)
+			if (!Scoring.bAimByScreen && Candidate.Distance > MinSideDistance && View.CameraDirection.Size2D() > MinSideView)
 			{
 				ViewAngle = FMath::Max(ViewAngle, GetAngle(FVector(View.CameraDirection.X, View.CameraDirection.Y, 0.0), View.Body.TransformVectorNoScale(FVector(Local.X, Local.Y, 0.0))));
 			}

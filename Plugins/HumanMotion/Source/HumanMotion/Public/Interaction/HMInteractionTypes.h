@@ -40,6 +40,10 @@ struct HUMANMOTION_API FHMInteractionPoint
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hand")
 	bool bUseFingers = false;
 
+	/** Quanto os dedos se fecham no contato: 0 = palma aberta, 1 = em volta de uma barra ou de um puxador. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Hand", meta = (ClampMin = "0", ClampMax = "1"))
+	float Grip = 0.0f;
+
 	/** Distância horizontal, do corpo ao ponto, em que o toque é aceito. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Limits", meta = (ClampMin = "0", Units = "cm"))
 	float MinDistance = 0.0f;
