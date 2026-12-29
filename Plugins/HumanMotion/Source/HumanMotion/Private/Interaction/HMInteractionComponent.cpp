@@ -295,7 +295,11 @@ void UHMInteractionComponent::Begin(const FHMInteractionPointRef& Target, const 
 	Record.Id = ++LastId;
 	Record.Target = Target;
 	ResetPlan();
-	FailedStances.Reset();
+	if (!(Target == LostTarget))
+	{
+		FailedStances.Reset();
+	}
+	LostTarget.Reset();
 	Record.State = EHMInteractionState::Evaluating;
 	Record.Outcome = EHMInteractionOutcome::InProgress;
 	Record.Priority = NewOptions.Priority;
@@ -706,7 +710,8 @@ void UHMInteractionComponent::Evaluate(const FHMInteractionPointState& Point, fl
 				return;
 			}
 		}
-		else if (bCanMove && Record.NumApproaches == 0 && Mechanism.IsValid() && CheckMechanismStance(GetRestingFrame(), Point, 0.75 * Mechanism->Settings.ReleaseFraction, true) != EHMReachReason::None)
+		else if (bCanMove && Record.NumApproaches == 0 && Mechanism.IsValid()
+			&& (IsFailedStance(GetRestingFrame().GetLocation()) || CheckMechanismStance(GetRestingFrame(), Point, 0.75 * Mechanism->Settings.ReleaseFraction, true) != EHMReachReason::None))
 		{
 			// Daqui se toca a peça, mas não se acompanha o movimento dela, ou ela bateria no corpo.
 			if (PlanApproach(Point) == EHMReachReason::None)
@@ -857,7 +862,7 @@ EHMReachReason UHMInteractionComponent::PlanApproach(const FHMInteractionPointSt
 	{
 		FVector Floor;
 		FVector FloorNormal;
-		if (FailedStances.ContainsByPredicate([&Candidate](const FVector& Failed) { return FVector::Dist2D(Failed, Candidate.Location) < SameStance; }))
+		if (IsFailedStance(Candidate.Location))
 		{
 			// Já se foi até ali, e na hora não deu: insistir no mesmo lugar daria no mesmo.
 			Candidate.Rejection = EHMReachReason::NoStance;
@@ -1099,16 +1104,41 @@ EHMReachReason UHMInteractionComponent::CheckMechanismStance(const FTransform& F
 	{
 		return EHMReachReason::None;
 	}
-	FHMInteractionPointState Later = Point;
-	Later.World = Part->Predict(Point.World, FMath::Lerp(Part->GetPosition(), Goal, Follow));
-	const FHMBodyReachSolution End = Body->EvaluateFrom(Frame, Later.MakeGoal(), HandRule);
-	return End.IsReachable() ? EHMReachReason::None : End.Reason;
+	// A mão que toca é a que conduz, e o caminho inteiro tem de servir: no limite do pulso, o fim pode estar ao alcance e o primeiro centímetro não.
+	const FHMBodyReachSolution Start = Body->EvaluateFrom(Frame, Point.MakeGoal(), HandRule);
+	if (!Start.IsReachable())
+	{
+		return Start.Reason;
+	}
+	const EHMHandRule SameHand = Start.Hand == EHMHand::Left ? EHMHandRule::OnlyLeft : EHMHandRule::OnlyRight;
+	for (const double Share : { 1.0, 0.15, 0.5 })
+	{
+		FHMInteractionPointState Later = Point;
+		Later.World = Part->Predict(Point.World, FMath::Lerp(Part->GetPosition(), Goal, Follow * Share));
+		const FHMBodyReachSolution Then = Body->EvaluateFrom(Frame, Later.MakeGoal(), SameHand);
+		if (!Then.IsReachable())
+		{
+			return Then.Reason;
+		}
+	}
+	return EHMReachReason::None;
+}
+
+bool UHMInteractionComponent::IsFailedStance(const FVector& Location) const
+{
+	return FailedStances.ContainsByPredicate([&Location](const FVector& Failed) { return FVector::Dist2D(Failed, Location) < HumanMotion::InteractionPrivate::SameStance; });
 }
 
 void UHMInteractionComponent::LetGo(EHMReachReason Reason)
 {
 	const UHMMechanismComponent* Part = Mechanism.Get();
 	const bool bUseful = Part && (FMath::Abs(Part->GetFraction() - Record.StartFraction) >= Part->Settings.MinUsefulFraction || Part->ShouldRelease());
+	if (!bUseful)
+	{
+		// Quem tentar de novo a mesma peça não insiste daqui.
+		FailedStances.Add(GetRestingFrame().GetLocation());
+		LostTarget = Record.Target;
+	}
 	Finish(bUseful ? EHMInteractionOutcome::Completed : EHMInteractionOutcome::Failed, bUseful ? EHMReachReason::None : Reason);
 }
 

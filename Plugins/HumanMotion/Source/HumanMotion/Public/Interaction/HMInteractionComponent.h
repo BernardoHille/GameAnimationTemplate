@@ -317,6 +317,7 @@ private:
 	void LetGo(EHMReachReason Reason);
 	/** De Frame, a mão acompanha a peça até onde precisa, e o corpo fica fora do caminho dela? None = sim. */
 	EHMReachReason CheckMechanismStance(const FTransform& Frame, const FHMInteractionPointState& Point, double Follow, bool bClear) const;
+	bool IsFailedStance(const FVector& Location) const;
 	void StepAside(const UHMMechanismComponent& Part);
 
 	/** Algumas vezes por segundo, procura o que surgiu entre o corpo e o alvo. */
@@ -419,7 +420,9 @@ private:
 	EHMReachReason PlanVerdict = EHMReachReason::None;
 	/** A procura terminou dizendo que o melhor lugar é onde o corpo já está. */
 	bool bStayIsBest = false;
-	/** Lugares a que esta interação já foi e de onde o braço, na hora, não passou. */
+	/** Lugares de onde o braço, na hora, não passou ou perdeu a peça. Valem até se escolher outro alvo. */
 	TArray<FVector, TInlineAllocator<4>> FailedStances;
+	/** A peça que a mão acabou de perder sem a mover. */
+	FHMInteractionPointRef LostTarget;
 	float LastTickCostMs = 0.0f;
 };
